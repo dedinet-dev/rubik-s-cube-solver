@@ -1083,10 +1083,11 @@ function solveFirstJS(cube, budget) {
 // by the total limit wanders through every longer prefix as well, an
 // exponentially larger tree. Returns { moves } on success, 'proof' if the
 // space was exhausted, 'budget' if out.
-function tryTotalJS(cube, limit, budget) {
+function tryTotalJS(cube, limit, budget, start = 0) {
   targetCube = cube;
   const flip = flipOf(cube.eo), twist = twistOf(cube.co), slice = sliceOf(cube.ep);
-  const h1 = p1Exact(twist, flip, slice, Math.max(pruneFS[slice * NFLIP + flip], pruneTS[slice * NTWIST + twist], pruneFT[flip * NTWIST + twist]));
+  let h1 = p1Exact(twist, flip, slice, Math.max(pruneFS[slice * NFLIP + flip], pruneTS[slice * NTWIST + twist], pruneFT[flip * NTWIST + twist]));
+  h1 = Math.max(h1, start);
   const onLeaf = makeLeafTotal(limit);
   for (let n1 = h1; n1 <= limit; n1++) {
     const r = dfs1(flip, twist, slice, 0, n1, budget, -1, onLeaf, true);
@@ -1099,6 +1100,24 @@ function tryTotalJS(cube, limit, budget) {
 function phase1Bound(cube) {
   const s = sliceOf(cube.ep), f = flipOf(cube.eo), t = twistOf(cube.co);
   return p1Exact(t, f, s, Math.max(pruneFS[s * NFLIP + f], pruneTS[s * NTWIST + t], pruneFT[f * NTWIST + t]));
+}
+
+// Exact shortest phase-1 distance. The nibble table resolves distances
+// 0..9; for the few roots one ply beyond its reach, a tiny IDA* over the
+// phase-1 coordinates finds the true distance (the lazy 9s make this only
+// tens of nodes). Starting tryTotal at this distance skips phase-1 depth
+// layers that cannot contain any subgroup endpoint.
+function phase1Minimal(cube) {
+  targetCube = cube;
+  const s = sliceOf(cube.ep), f = flipOf(cube.eo), t = twistOf(cube.co);
+  const h0 = p1Exact(t, f, s, Math.max(pruneFS[s * NFLIP + f], pruneTS[s * NTWIST + t], pruneFT[f * NTWIST + t]));
+  const budget = { left: 100_000 };
+  for (let limit = h0; limit <= 13; limit++) {
+    const r = dfs1(f, t, s, 0, limit, budget, -1, (depth) => { leafDepth = depth; return 1; }, false);
+    if (r === 1) return leafDepth;
+    if (r === 2) break;
+  }
+  return h0; // conservative fallback if the tiny search ever runs out
 }
 
 // Six re-expressions of the same cube: three axis choices (the cube itself,
@@ -1146,6 +1165,8 @@ function solveCube(cube, firstBudget) {
   // solution set has the original's lengths, so each phase-1 distance is
   // admissible, and the max is the strongest one available.
   const allViews = buildAllVariants(cube);
+  for (const v of variants) v.p1 = phase1Minimal(v.c);
+  for (const v of allViews) v.p1 = phase1Minimal(v.c);
   const firstVariants = variants;
   // First solution: try every variant, keep the shortest mapped result.
   let sol = null;
@@ -1171,8 +1192,8 @@ function solveCube(cube, firstBudget) {
   // Lower bound on the total length: every variant's phase-1 distance
   // constrains the same solution lengths, so take the max over all views.
   let lb = 0;
-  for (const v of allViews) lb = Math.max(lb, phase1Bound(v.c));
-  return { best: sol, len: sol.length, lb, done: sol.length <= lb, variants, cursor: 0, proven: new Set() };
+  for (const v of allViews) lb = Math.max(lb, v.p1);
+  return { best: sol, len: sol.length, lb, done: sol.length <= lb, variants, allViews, cursor: 0, proven: new Set() };
 }
 
 function improveCube(cube, state, cap) {
@@ -1190,7 +1211,7 @@ function improveCube(cube, state, cap) {
     tried++;
     if (state.proven.has(vi)) continue;
     const v = state.variants[vi];
-    const r = tryTotal(v.c, target, budget);
+    const r = tryTotal(v.c, target, budget, v.p1 || 0);
     if (typeof r === 'object') {
       const cand = merged(mapSolution(v, r.moves));
       if (isSolved(applyMoves(cube, cand)) && cand.length < state.len) {
@@ -2319,13 +2340,17 @@ function fnDfs1() {
   ];
   return encFn(body, Array(18).fill(I32));
 }
-// ---- tryTotal(limit=0) -> i32 ; locals 1=h1 2=n1 3=r 4=tmp ----
+// ---- tryTotal(limit=0, start=1) -> i32 ; locals 2=h1 3=n1 4=r 5=tmp ----
 function fnTryTotal() {
-  const limit = 0, h1 = 1, n1 = 2, r = 3, tmp = 4;
+  const limit = 0, start = 1, h1 = 2, n1 = 3, r = 4, tmp = 5;
   const body = [
     C(1), GS(GB_MODE), L(limit), GS(GB_TLIMIT),
     ...targetCoords(),
     ...p1Bound(h1, tmp),
+    // A precomputed exact phase-1 distance can exceed the table floor;
+    // skip every n1 layer that cannot reach the subgroup.
+    L(start), L(h1), 'i32.gt_s',
+    IF, L(start), LS(h1), END,
     L(h1), LS(n1),
     ...forLoop(
       [L(n1), L(limit), 'i32.gt_s'],
@@ -2338,7 +2363,7 @@ function fnTryTotal() {
       ]),
     C(0),
   ];
-  return encFn(body, [I32, I32, I32, I32]);
+  return encFn(body, [I32, I32, I32, I32, I32]);
 }
 // ---- solveFirst() -> i32 ; locals 0=limit 1=r 2=d1 3=ff 4=h2 5=i 6=solved 7=tmp ----
 function fnSolveFirst() {
@@ -2440,8 +2465,9 @@ function buildModule() {
     [FUNC, 0, 1, I32],                    // 7 solveFirst ()->i32
     [FUNC, 3, I32, I32, I32, 1, I32],     // 8 finGet / resolve9 (i32,i32,i32)->i32
     [FUNC, 5, I32, I32, I32, I32, I32, 1, I32], // 9 finDesc (i32 x5)->i32
+    [FUNC, 2, I32, I32, 1, I32],               // 10 tryTotal (i32,i32)->i32
   ];
-  const typeIdx = [0, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 8];
+  const typeIdx = [0, 1, 1, 1, 2, 3, 4, 5, 10, 7, 8, 9, 8];
   const bodies = [
     fnPermCoord(), fnSliceOf(), fnTwistFlip(7, 3), fnTwistFlip(11, 2), fnLeaf(),
     fnDfs2(), fnP2From(), fnDfs1(), fnTryTotal(), fnSolveFirst(),
@@ -2574,10 +2600,10 @@ function readOut(mem) {
       budget.left = Number(ex.budget.value);
       return r < 0 ? null : readOut(ex.mem);
     },
-    tryTotal(cube, limit, budget) {
+    tryTotal(cube, limit, budget, start = 0) {
       setTarget(ex.mem, cube);
       ex.budget.value = BigInt(Math.max(0, Math.floor(budget.left)));
-      const r = ex.tryTotal(limit);
+      const r = ex.tryTotal(limit, start | 0);
       budget.left = Number(ex.budget.value);
       return r === 1 ? { moves: readOut(ex.mem) } : r === 0 ? 'proof' : 'budget';
     },
@@ -2603,8 +2629,8 @@ function initWasm() {
 function solveFirst(cube, budget) {
   return wasmEngine !== null ? wasmEngine.solveFirst(cube, budget) : solveFirstJS(cube, budget);
 }
-function tryTotal(cube, limit, budget) {
-  return wasmEngine !== null ? wasmEngine.tryTotal(cube, limit, budget) : tryTotalJS(cube, limit, budget);
+function tryTotal(cube, limit, budget, start = 0) {
+  return wasmEngine !== null ? wasmEngine.tryTotal(cube, limit, budget, start) : tryTotalJS(cube, limit, budget, start);
 }
 
 // ---------------------------------------------------------------------------
@@ -2686,7 +2712,7 @@ function deepSweep(jobs, budgetNodes, minLen, cap) {
       const v = st.variants[vi];
       const given = Math.min(cap, pool);
       const budget = { left: given };
-      const r = tryTotal(v.c, target, budget);
+      const r = tryTotal(v.c, target, budget, v.p1 || 0);
       const spentNow = given - Math.max(0, budget.left);
       pool -= spentNow;
       st.deepSpent = (st.deepSpent || 0) + spentNow;
@@ -2800,7 +2826,7 @@ function classFocus(jobs, budgetNodes, cap) {
       const given = Math.min(cap, pool);
       const budget = { left: given };
       const v = st.variants[vi];
-      const r = tryTotal(v.c, target, budget);
+      const r = tryTotal(v.c, target, budget, v.p1 || 0);
       const spent = given - Math.max(0, budget.left);
       pool -= spent;
       if (DEBUG_DEEP) console.error(`[focus] ${job.id} target=${target} vi=${vi} spent=${spent} result=${typeof r === 'object' ? 'found' : r}`);
@@ -2824,6 +2850,62 @@ function classFocus(jobs, budgetNodes, cap) {
         st.cut.add(vi); // cap spent at this class: move to the next one
       }
     }
+  }
+  return pool;
+}
+
+// v8: appended lane lottery. The six class representatives are sufficient
+// for a COMPLETE proof of a target, but a bounded search is not a proof:
+// sibling rotations traverse the same solution splits in a different move
+// order, and a shave can sit a few hundred thousand nodes into one lane
+// while its representative needs tens of millions. A small round-robin
+// over all 48 lanes with a compact cap catches those early lanes without
+// displacing any earlier phase. Only verified strict shaves are accepted.
+function laneSweep(jobs, budgetNodes, cap) {
+  let pool = budgetNodes;
+  let maxLen = 0;
+  for (const job of jobs) if (job.state && job.state.best !== null) maxLen = Math.max(maxLen, job.state.len);
+  const classLanes = CLASS_ORDER.map(() => []);
+  for (let vi = 0; vi < 48; vi++) classLanes[CLASS_ID_OF[vi]].push(vi);
+  while (pool > 0) {
+    let any = false;
+    for (let vi = 0; vi < 48 && pool > 0; vi++) {
+      for (let i = 0; i < jobs.length && pool > 0; i++) {
+        const st = jobs[i].state;
+        if (!st || st.done || st.best === null || st.len < maxLen || !st.allViews) continue;
+        const target = st.len - 1;
+        if (st.laneTarget !== target) { st.laneUsed = new Set(); st.laneTarget = target; }
+        if (st.laneUsed.has(vi)) continue;
+        any = true;
+        const v = st.allViews[vi];
+        const given = Math.min(cap, pool);
+        const budget = { left: given };
+        const r = tryTotal(v.c, target, budget, v.p1 || 0);
+        const spent = given - Math.max(0, budget.left);
+        pool -= spent;
+        if (DEBUG_DEEP) console.error(`[lane] ${jobs[i].id} target=${target} vi=${vi} class=${CLASS_KEY_OF[vi]} spent=${spent} result=${typeof r === 'object' ? 'found' : r}`);
+        if (typeof r === 'object') {
+          const cand = merged(mapSolution(v, r.moves));
+          if (isSolved(applyMoves(jobs[i].cube, cand)) && cand.length < st.len) {
+            st.best = cand;
+            st.len = cand.length;
+            st.laneUsed = new Set();
+            st.laneTarget = null;
+            st.proven.clear();
+            if (st.len <= st.lb) st.done = true;
+          } else {
+            st.laneUsed.add(vi);
+          }
+          continue;
+        }
+        if (r === 'proof') {
+          for (const lvi of classLanes[CLASS_ID_OF[vi]]) st.laneUsed.add(lvi);
+        } else {
+          st.laneUsed.add(vi);
+        }
+      }
+    }
+    if (!any) break;
   }
   return pool;
 }
@@ -2984,6 +3066,10 @@ function main() {
   // around 45 s of searching on the court box (< 60 s even at ~1.3x slower),
   // with the peak memory unchanged (no new tables).
   classFocus(jobs, envBudget('RUBIK_B_FOCUS', 40_000_000), envBudget('RUBIK_B_FOCUS_CAP', 14_000_000));
+  // v8: a compact, strictly appended sweep of the sibling rotation lanes.
+  // 6M WASM nodes is enough to reach the cheap lane finds without pushing
+  // the set much beyond the champion's ~45 s wall.
+  laneSweep(jobs, envBudget('RUBIK_B_LANES', 6_000_000), envBudget('RUBIK_B_LANE_CAP', 500_000));
   if (DEBUG_DEEP) for (const job of jobs) console.error(`[deep-total] ${job.id} len=${job.state ? job.state.len : 'null'} deepSpent=${(job.state && job.state.deepSpent) || 0}`);
   const NAMES = ['', '2', "'"];
   for (const job of jobs) {

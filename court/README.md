@@ -26,8 +26,8 @@ holdouts are the point, and practice alone proves little.
 | set      | bar        |
 |----------|------------|
 | practice | >= 835,615 |
-| h1       | >= 799,645 |
-| h2       | >= 814,567 |
+| h1       | >= 805,339 |
+| h2       | >= 821,046 |
 
 Stretch on practice: **843,270**, the best known vector
 (16,17,16,15,17,16,16,17,17,17). Sandbox limits per set:

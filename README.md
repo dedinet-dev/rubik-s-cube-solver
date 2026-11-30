@@ -37,10 +37,10 @@ A two-phase Rubik's Cube solver in a single TypeScript file:
 | set | score | per-cube lengths |
 |---|---|---|
 | practice | **835,615** | 16,17,16,15,17,16,16,17,18,17 |
-| held-out h1 | 799,645 | 18,16,17,16,17,18,16,19,16,19 |
-| held-out h2 | 814,567 | 17,19,17,19,17,18,16,18,17,15 |
+| held-out h1 | 805,339 | 18,16,17,16,17,18,16,18,16,19 |
+| held-out h2 | 821,046 | 17,19,17,18,17,18,16,18,17,15 |
 
-Full practice run: ~43 s wall, peak RSS 410 MB (sandbox: 60 s, 512 MB).
+Full practice run: ~46 s wall, peak RSS 433 MB (sandbox: 60 s, 512 MB).
 The house baseline scores 564,967 on the same set.
 
 ## The arc
