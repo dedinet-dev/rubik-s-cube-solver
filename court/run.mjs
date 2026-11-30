@@ -104,10 +104,15 @@ for (const setName of SETS) {
   let determinism = '';
   if (setName === 'practice') {
     const second = await runOnce(setName);
-    const b = scoreSet(setName, second.out);
-    const identical = Object.keys(a.solutions).every((id) => a.solutions[id] === b.solutions[id]);
-    determinism = identical ? ', run 2 byte-identical' : ', RUN 2 DIFFERS (not deterministic)';
-    if (!identical) allOk = false;
+    if (second.error) {
+      determinism = `, RUN 2 FAILED (${second.error})`;
+      allOk = false;
+    } else {
+      const b = scoreSet(setName, second.out);
+      const identical = Object.keys(a.solutions).every((id) => a.solutions[id] === b.solutions[id]);
+      determinism = identical ? ', run 2 byte-identical' : ', RUN 2 DIFFERS (not deterministic)';
+      if (!identical) allOk = false;
+    }
     rmSync(second.out, { recursive: true, force: true });
   }
   const wallFlag = first.wall > 60 ? ' OVER-60s' : '';
