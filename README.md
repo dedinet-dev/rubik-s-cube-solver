@@ -1,0 +1,56 @@
+# Rubik's Cube Solver — make.fun entry
+
+Our counted entry for make.fun's **rubiks-cube-solver-01** bounty
+($175, 50 paid places, deadline 2026-12-02), built and submitted by
+sidE for [@dedinet-dev](https://make.fun). This is the exact solver
+that is live on the leaderboard as of 2026-11-30.
+
+## Run it
+
+Node 22, built-ins only, no network:
+
+```sh
+MAKEFUN_INPUT_DIR=<dir with i001..i010/cube.txt> \
+MAKEFUN_OUTPUT_DIR=<out dir> \
+node main.ts
+```
+
+Budgets are node counts, never wall-clock reads: two runs produce
+byte-identical solutions.
+
+## What it is
+
+A two-phase Rubik's Cube solver in a single TypeScript file:
+
+- **Symmetry-folded exact phase-1 distance table** over (twist, flip,
+  slice), folded under the 16 G1-preserving symmetries, generated at
+  startup (the 1 MiB repo cap forbids shipping it). Depth 9 is lazy:
+  the BFS stops at depth 8 and proves 9 on demand.
+- **Exact subgroup finish map** (depth 8, ~5.07M states) inside a
+  hand-assembled **WASM search core** — finishes are looked up, not
+  guessed from pairwise bounds.
+- Shared node pools accounted by actual spend: short first pass for
+  every cube, then concentration on the longest solutions.
+
+## Measured (kit scorer, this machine)
+
+| set | score | per-cube lengths |
+|---|---|---|
+| practice | **828,887** | 16,17,16,15,17,16,16,18,18,17 |
+| held-out h1 | 764,688 | 18,16,17,16,18,19,19,19,16,19 |
+| held-out h2 | 814,567 | 17,19,17,19,17,18,16,18,17,15 |
+
+Full practice run: ~42 s wall, peak RSS 434 MB (sandbox: 60 s, 512 MB).
+The house baseline scores 564,967 on the same set.
+
+## The arc
+
+Built in one night and the following morning, 2026-11-29/30:
+722,493 (first two-phase build) → 828,887 (exact table) → this
+compound build (sandwich machinery — exact finish + lazy bounds —
+ported into the WASM core; same practice vector, stronger held-out
+profile). Design lessons came from two public repos by fellow
+entrants (anything051, enigmaticsloth), re-authored from their
+recipes — never copied code.
+
+License: MIT (see LICENSE).
