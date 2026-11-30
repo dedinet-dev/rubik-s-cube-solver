@@ -1300,6 +1300,7 @@ function buildFinishMap() {
   const counts = [1];
   for (let d = 1; d <= FIN_DEPTH; d++) {
     const next = [];
+    let count = 0;
     for (const key of frontier) {
       const sp = key % 24;
       const rest = (key - sp) / 24;
@@ -1309,10 +1310,10 @@ function buildFinishMap() {
       for (let k = 0; k < P2MOVES.length; k++) {
         const m = P2MOVES[k];
         const nk = (cpMove[cpB + m] * 40320 + epMove[epB + m]) * 24 + spMove[spB + m];
-        if (finGet(nk) < 0) { put(nk, d); next.push(nk); }
+        if (finGet(nk) < 0) { put(nk, d); if (d < FIN_DEPTH) next.push(nk); count++; }
       }
     }
-    counts.push(next.length);
+    counts.push(count);
     frontier = next;
   }
   finBallCounts = counts;
@@ -1551,6 +1552,16 @@ function layout(T) {
   take('SLICE_SYM', 16 * NSLICE * 2, 2);
   take('FIN_KEY_LO', T.finSize * 4, 4);
   take('FIN_LEN', T.finSize);
+  // Small raw-coordinate ball: prefiltered child masks for the hot
+  // last five levels, stored directly in the module (no second copy).
+  take('P1_NEAR', (1 << 18) * 12, 4);
+  take('ALLOW_MASK', 7 * 4, 4);
+  take('FOUR_MOVE', 495 * 24 * 18 * 2, 2);
+  take('MERGE_EP', 70 * 24 * 24 * 2, 2);
+  take('ROOT_PERMS', 4 * 4, 4);
+  take('LEFT_CP', 4 * NPERM * 2, 2);
+  take('LEFT_EP', 4 * NPERM * 2, 2);
+  take('LEFT_SP', 4 * 24 * 2, 2);
   take('MOVE_CP', 18 * 8);
   take('MOVE_CO', 18 * 8);
   take('MOVE_EP', 18 * 12);
@@ -1610,7 +1621,7 @@ const OP = {
   'i32.lt_u': 0x49, 'i32.gt_s': 0x4a, 'i32.gt_u': 0x4b, 'i32.le_s': 0x4c, 'i32.ge_s': 0x4e,
   'i64.le_s': 0x57, 'i64.eq': 0x51,
   'i32.add': 0x6a, 'i32.sub': 0x6b, 'i32.mul': 0x6c, 'i32.div_s': 0x6d,
-  'i32.rem_s': 0x6f, 'i32.shr_u': 0x76, 'i32.and': 0x71, 'i32.or': 0x72, 'i32.xor': 0x73,
+  'i32.ctz': 0x68, 'i32.rem_s': 0x6f, 'i32.shr_u': 0x76, 'i32.and': 0x71, 'i32.or': 0x72, 'i32.xor': 0x73,
   'i64.add': 0x7c, 'i64.sub': 0x7d, 'i64.mul': 0x7e, 'i64.shr_u': 0x88,
   'i32.wrap_i64': 0xa7, 'i64.extend_i32_s': 0xac, 'i64.extend_i32_u': 0xad,
 };
@@ -1661,6 +1672,7 @@ const BR = (d) => ['br', d], BRIF = (d) => ['br_if', d];
 
 const GB_BUDGET = 0, GB_P2FD = 1, GB_LEAFD = 2, GB_MODE = 3, GB_TLIMIT = 4,
   GB_LCP = 5, GB_LEP = 6, GB_LSP = 7, GB_P2LEN = 8, GB_FLIP = 9, GB_TWIST = 10, GB_SLICE = 11;
+const GB_PAIR = 12, GB_ALT = 13;
 const F_PERMCOORD = 0, F_SLICEOF = 1, F_TWISTOF = 2, F_FLIPOF = 3, F_LEAF = 4,
   F_DFS2 = 5, F_P2FROM = 6, F_DFS1 = 7, F_TRYTOTAL = 8, F_SOLVEFIRST = 9,
   F_FINGET = 10, F_FINDESC = 11, F_RESOLVE9 = 12;
@@ -1962,6 +1974,24 @@ function fnLeaf() {
       ]),
   ];
   const body = [
+    // The total-length search only needs permutations. Walk four
+    // compact move tables instead of replaying 40 cubie fields and
+    // re-ranking all three permutations at each subgroup crossing.
+    G(GB_MODE), IF,
+      C(0), LD32(Y.ROOT_PERMS), LS(cur), C(0), LD32(Y.ROOT_PERMS+4), LS(nxt),
+      C(0), LD32(Y.ROOT_PERMS+8), LS(src), C(0), LD32(Y.ROOT_PERMS+12), LS(tmp),
+      C(1), LS(d),
+      ...forLoop([L(d), L(depth), 'i32.gt_s'], [
+        L(d), C(4), 'i32.mul', LD32(Y.P1MOVE), LS(m),
+        ...moveLookup(Y.CP_MOVE, cur, m), LS(cur),
+        ...moveLookup(Y.FOUR_MOVE, nxt, m), LS(nxt),
+        ...moveLookup(Y.FOUR_MOVE, src, m), LS(src),
+        ...moveLookup(Y.FOUR_MOVE, tmp, m), LS(tmp),
+        L(d), C(1), 'i32.add', LS(d),
+      ]),
+      L(cur), GS(GB_LCP), L(tmp), C(24), 'i32.rem_s', GS(GB_LSP),
+      L(nxt), C(24), 'i32.mul', L(src), C(24), 'i32.rem_s', 'i32.add', C(2), 'i32.mul', LD16(Y.MERGE_EP), GS(GB_LEP),
+      'return', END,
     ...copy40([C(Y.BUFA)], [C(Y.TARGET)]),
     C(Y.BUFA), LS(cur), C(Y.BUFB), LS(nxt),
     C(1), LS(d),
@@ -2099,6 +2129,11 @@ function fnP2From() {
       ]),
   ];
   const body = [
+    G(GB_PAIR), IF,
+      // One possible merge at the phase boundary is worth one ply.
+      ...p2Bound(cp, ep, sp, h, tmp),
+      L(h), L(limit), C(1), 'i32.add', 'i32.gt_s', IF, C(0), 'return', END,
+    END,
     // v5 finish-map fast path: where the map reaches, the finish
     // length is exact — no loose-bound DFS at all. A state at exact
     // length ell <= limit is finished by greedy descent (budget
@@ -2147,6 +2182,7 @@ function fnP2From() {
       L(ell), L(limit), 'i32.gt_s',
       IF, C(0), 'return', END,
     END,
+    G(GB_PAIR), IF, L(limit), C(FIN_DEPTH), 'i32.lt_s', IF, C(0), 'return', END, END,
     ...p2Bound(cp, ep, sp, h, tmp),
     L(h), 'i32.eqz',
     IF, C(0), GS(GB_P2LEN), C(1), 'return', END,
@@ -2242,6 +2278,17 @@ function fnDfs1() {
         END,
         G(GB_LCP), G(GB_LEP), G(GB_LSP), G(GB_TLIMIT), L(depth), 'i32.sub', L(ff),
         CALL(F_P2FROM), LS(r),
+        G(GB_PAIR), IF, L(r), 'i32.eqz', IF,
+          // P and P' differ by left multiplication by P2. They
+          // have identical phase-1 trees; test the second finish
+          // here rather than doing that entire search twice.
+          G(GB_PAIR), C(1), 'i32.sub', LS(k),
+          L(k), C(NPERM), 'i32.mul', G(GB_LCP), 'i32.add', C(2), 'i32.mul', LD16(Y.LEFT_CP),
+          L(k), C(NPERM), 'i32.mul', G(GB_LEP), 'i32.add', C(2), 'i32.mul', LD16(Y.LEFT_EP),
+          L(k), C(24), 'i32.mul', G(GB_LSP), 'i32.add', C(2), 'i32.mul', LD16(Y.LEFT_SP),
+          G(GB_TLIMIT), L(depth), 'i32.sub', L(ff), CALL(F_P2FROM), LS(r),
+          L(r), C(1), 'i32.eq', IF, C(1), GS(GB_ALT), END,
+        END, END,
         L(r), C(1), 'i32.eq',
         IF,
           C(0), LS(d),
@@ -2264,6 +2311,31 @@ function fnDfs1() {
         L(r), 'return',
       END,
     END,
+    L(limit), L(depth), 'i32.sub', LS(d),
+    L(d), C(5), 'i32.le_s', IF,
+      L(twist), C(2048), 'i32.mul', L(flip), 'i32.add', C(495), 'i32.mul', L(slice), 'i32.add', LS(eidx),
+      L(eidx), C(0x9e3779b1|0), 'i32.mul', C(14), 'i32.shr_u', LS(k),
+      BLK, LOP,
+        L(k), C(12), 'i32.mul', C(Y.P1_NEAR), 'i32.add', LS(base),
+        L(base), LD32(), L(eidx), C(1), 'i32.add', 'i32.eq', BRIF(1),
+        L(k), C(1), 'i32.add', C(0x3ffff), 'i32.and', LS(k), BR(0), END, END,
+      L(base), LD32(4), LS(tmp), L(tmp), C(18), 'i32.shr_u', LS(ev),
+      L(prevFace), C(1), 'i32.add', C(4), 'i32.mul', LD32(Y.ALLOW_MASK), LS(count),
+      L(d), L(ev), 'i32.eq', IF,
+        L(count), L(tmp), 'i32.and', LS(count),
+      ELSE, L(d), L(ev), C(1), 'i32.add', 'i32.eq', IF,
+        L(count), L(base), LD32(8), 'i32.and', LS(count), END, END,
+      ...forLoop([L(count), 'i32.eqz'], [
+        L(count), 'i32.ctz', LS(m), L(count), L(count), C(1), 'i32.sub', 'i32.and', LS(count),
+        ...moveLookup(Y.FLIP_MOVE, flip, m), LS(nflip),
+        ...moveLookup(Y.TWIST_MOVE, twist, m), LS(ntwist),
+        ...moveLookup(Y.SLICE_MOVE, slice, m), LS(nslice),
+        L(depth), C(1), 'i32.add', C(4), 'i32.mul', L(m), ST32(Y.P1MOVE),
+        L(nflip), L(ntwist), L(nslice), L(depth), C(1), 'i32.add', L(limit), L(m), C(3), 'i32.div_s', L(exactLeaf),
+        L(nflip), L(ntwist), 'i32.or', L(nslice), C(SLICE_GOAL), 'i32.xor', 'i32.or',
+        CALL(F_DFS1), LS(r), L(r), IF, L(r), 'return', END,
+      ]),
+      C(0), 'return', END,
     L(prevFace), C(1), 'i32.add', C(37), 'i32.mul', C(Y.ALLOW1), 'i32.add', LS(base),
     L(base), LD8(), LS(count),
     C(0), LS(k),
@@ -2479,11 +2551,13 @@ function buildModule() {
   };
   const globals = [
     [I64, 1, 0x42, ...sleb(0), 0x0b],
-    ...Array.from({ length: 11 }, () => [I32, 1, 0x41, ...sleb(0), 0x0b]),
+    ...Array.from({ length: GB_ALT }, () => [I32, 1, 0x41, ...sleb(0), 0x0b]),
   ];
   const exports_ = [
     [...encName('mem'), 0x02, 0],
     [...encName('budget'), 0x03, 0],
+    [...encName('pair'), 0x03, GB_PAIR],
+    [...encName('alt'), 0x03, GB_ALT],
     [...encName('tryTotal'), 0x00, F_TRYTOTAL],
     [...encName('solveFirst'), 0x00, F_SOLVEFIRST],
     [...encName('p2from'), 0x00, F_P2FROM],
@@ -2512,7 +2586,35 @@ function fillMemory(mem, T, helpers) {
   put16(Y.TWIST_MOVE, T.twistMove);
   put16(Y.FLIP_MOVE, T.flipMove);
   put16(Y.SLICE_MOVE, T.sliceMove);
+  const fourMove = new Uint16Array(mem.buffer, Y.FOUR_MOVE, 495*24*18);
+  const mergeEp = new Uint16Array(mem.buffer, Y.MERGE_EP, 70*24*24);
+  const perms = Array.from({length: 24}, (_, p) => permFromCoord(p, 4));
+  for (let s = 0; s < 495; s++) {
+    const pos = repSliceEp(s);
+    for (let p = 0; p < 24; p++) {
+      const ep = pos.map(x => x < 8 ? x : 8 + perms[p][x-8]);
+      for (let m = 0; m < 18; m++)
+        fourMove[(s*24+p)*18+m] = fourOf(T.MOVES[m].ep.map(i => ep[i]), 8);
+      if (s < 70) for (let q = 0; q < 24; q++) {
+        const ud = pos.slice(0, 8).map(x => x >= 8 ? perms[p][x-8] : 4+perms[q][x]);
+        mergeEp[(s*24+p)*24+q] = permCoord(ud, 8);
+      }
+    }
+  }
   put16(Y.CP_MOVE, T.cpMove);
+  // Left multiplication by a side half-turn at a subgroup leaf
+  // relabels cubies (as opposed to permuting their positions).
+  const halfTurns = [4,7,13,16].map(m => T.MOVES[m]);
+  for (let i = 0; i < NPERM; i++) {
+    const p = permFromCoord(i, 8);
+    for (let j = 0; j < 4; j++) {
+      const mv = halfTurns[j], k = j*NPERM+i;
+      u16[Y.LEFT_CP/2+k] = permCoord(p.map(x => mv.cp[x]), 8);
+      u16[Y.LEFT_EP/2+k] = permCoord(p.map(x => mv.ep[x]), 8);
+    }
+  }
+  for (let i = 0; i < 24; i++) for (let j = 0; j < 4; j++)
+    u16[Y.LEFT_SP/2+j*24+i] = permCoord(perms[i].map(x => halfTurns[j].ep[x+8]-8), 4);
   put16(Y.EP_MOVE, T.epMove);
   put16(Y.SP_MOVE, T.spMove);
   u8.set(T.pruneFS, Y.PRUNE_FS);
@@ -2561,12 +2663,63 @@ function fillMemory(mem, T, helpers) {
   }
   // v5: the finish map.
   const u32 = new Uint32Array(mem.buffer);
+  for (let i = 0; i < 7; i++)
+    u32[(Y.ALLOW_MASK >> 2) + i] = ALLOWED1_M[i].reduce((a,m) => a | (1 << m), 0);
+  // Index the radius-five ball, then record the moves to lower and
+  // equal-or-lower shells. One lookup at a parent replaces as many
+  // as fifteen separate cascades of child pruning-table reads.
+  const near = new Uint32Array(mem.buffer, Y.P1_NEAR, 3 << 18);
+  const slotOf = key => {
+    let i = Math.imul(key, 0x9e3779b1) >>> 14;
+    while (near[3*i] && near[3*i] !== key+1) i = (i+1) & 0x3ffff;
+    return 3*i;
+  };
+  const queue = new Uint32Array(1 << 18);
+  let n = 1;
+  queue[0] = SLICE_GOAL;
+  near[slotOf(SLICE_GOAL)] = SLICE_GOAL+1;
+  for (let i = 0; i < n; i++) {
+    const key = queue[i], slot = slotOf(key), d = near[slot+1] >>> 18;
+    const tf = Math.floor(key / NSLICE), s = key % NSLICE;
+    const t = tf >>> 11, f = tf & 2047;
+    let down = 0, same = 0;
+    for (let m = 0; m < 18; m++) {
+      const nk = (T.twistMove[t*18+m]*2048 + T.flipMove[f*18+m])*495 + T.sliceMove[s*18+m];
+      const ns = slotOf(nk);
+      if (!near[ns]) {
+        if (d < 5) {
+          near[ns] = nk+1; near[ns+1] = (d+1) << 18;
+          queue[n++] = nk;
+        }
+      } else {
+        const nd = near[ns+1] >>> 18;
+        if (nd < d) down |= 1 << m;
+        if (nd <= d) same |= 1 << m;
+      }
+    }
+    near[slot+1] |= down;
+    near[slot+2] = same;
+  }
   u32.set(T.finKeyLo, Y.FIN_KEY_LO / 4);
   u8.set(T.finLen, Y.FIN_LEN);
 }
 
+// Four labelled edges: a combination rank for their positions and a
+// Lehmer rank for their order within those positions.
+function fourOf(ep, first) {
+  let comb = 0;
+  const p = [];
+  for (let i = 0; i < 12; i++) if (ep[i] >= first && ep[i] < first+4) {
+    p.push(ep[i]); comb += cnk(i, p.length);
+  }
+  return 24*comb + permCoord(p, 4);
+}
+
 function setTarget(mem, cube) {
   const u8 = new Uint8Array(mem.buffer);
+  new Uint32Array(mem.buffer, Y.ROOT_PERMS, 4).set([
+    permCoord(cube.cp, 8), fourOf(cube.ep, 0), fourOf(cube.ep, 4), fourOf(cube.ep, 8),
+  ]);
   u8.set(cube.cp, Y.TARGET);
   u8.set(cube.co, Y.TARGET + 8);
   u8.set(cube.ep, Y.TARGET + 16);
@@ -2600,8 +2753,10 @@ function readOut(mem) {
       budget.left = Number(ex.budget.value);
       return r < 0 ? null : readOut(ex.mem);
     },
-    tryTotal(cube, limit, budget, start = 0) {
+    tryTotal(cube, limit, budget, start = 0, pair = 0) {
       setTarget(ex.mem, cube);
+      ex.pair.value = pair;
+      ex.alt.value = 0;
       ex.budget.value = BigInt(Math.max(0, Math.floor(budget.left)));
       const r = ex.tryTotal(limit, start | 0);
       budget.left = Number(ex.budget.value);
@@ -2966,6 +3121,38 @@ function breadthImprove(jobs, budgetNodes) {
 // Court configurations are env-overridable so the pre-registered
 // budget variants (rubik-work12/config-log.md) run without editing
 // the file; the defaults are the shipped configuration.
+// A left move changes which coset phase 1 is trying to reach. If
+// (P * cube) * A * B = 1, then A * B * P solves cube. This lets a
+// short subgroup run *inside* the solution serve as phase 2, rather
+// than requiring a long subgroup run at either end.
+function preMoveSweep(jobs, pool, cap) {
+  const work = [];
+  for (const job of jobs) {
+    const st = job.state;
+    if (!st?.best || st.done) continue;
+    for (const v of st.variants) {
+      for (const m of [3, 5, 6, 8, 12, 14, 15, 17]) {
+        const c = mul(MOVES[m], v.c);
+        work.push({job, v, m, c, h: phase1Bound(c)});
+      }
+    }
+  }
+  work.sort((a,b) => b.job.state.len - a.job.state.len || a.h - b.h);
+  for (const {job, v, m, c, h} of work) {
+    if (pool <= 0) break;
+    const st = job.state;
+    const given = Math.min(pool, cap), budget = {left: given};
+    const r = tryTotal(c, st.len - 2, budget, h);
+    pool -= given - Math.max(0, budget.left);
+    if (typeof r !== 'object') continue;
+    const cand = merged(mapSolution(v, r.moves.concat(m)));
+    if (cand.length < st.len && isSolved(applyMoves(job.cube, cand))) {
+      st.best = cand;
+      st.len = cand.length;
+    }
+  }
+}
+
 function envBudget(name, dflt) {
   const v = Number(process.env[name]);
   return Number.isFinite(v) && v > 0 ? Math.floor(v) : dflt;
