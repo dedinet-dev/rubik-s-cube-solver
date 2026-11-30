@@ -1128,8 +1128,25 @@ function mapSolution(variant, moves) {
 
 function solveCube(cube, firstBudget) {
   if (isSolved(cube)) return { best: [], len: 0, lb: 0, done: true, variants: [], cursor: 0, proven: new Set() };
-  const variants = buildAllVariants(cube);
-  const firstVariants = buildVariants(cube);
+  // v7: the improvement searches walk only the six CLASS representatives
+  // (three axis images x inverse). The 48 rotation views form six classes
+  // of eight: the eight views of a class differ by a G1-preserving
+  // rotation, which is an automorphism of the move graph fixing the
+  // subgroup, so every class view has exactly the same set of
+  // (phase-1 length, phase-2 length) solution splits. Eight partial
+  // searches at a class's splits therefore sample one tree eight times
+  // over; one exhaustive search per class is the same node count with
+  // eight times the depth, and a completed search in one view proves the
+  // whole class (no solution at or below the target exists in any of
+  // them). Measured on practice i008: the 18 -> 17 shave lives at phase-1
+  // depth 14+ (every depth <= 13 completes in ~1.5M nodes, depth 14+
+  // costs >8M), i.e. far beyond what an eighth of the pool could reach.
+  const variants = buildVariants(cube);
+  // The lower bound still takes the max over all 48 views: every view's
+  // solution set has the original's lengths, so each phase-1 distance is
+  // admissible, and the max is the strongest one available.
+  const allViews = buildAllVariants(cube);
+  const firstVariants = variants;
   // First solution: try every variant, keep the shortest mapped result.
   let sol = null;
   for (const v of firstVariants) {
@@ -1152,9 +1169,9 @@ function solveCube(cube, firstBudget) {
   }
   if (sol === null) return null;
   // Lower bound on the total length: every variant's phase-1 distance
-  // constrains the same solution lengths, so take the max.
+  // constrains the same solution lengths, so take the max over all views.
   let lb = 0;
-  for (const v of variants) lb = Math.max(lb, phase1Bound(v.c));
+  for (const v of allViews) lb = Math.max(lb, phase1Bound(v.c));
   return { best: sol, len: sol.length, lb, done: sol.length <= lb, variants, cursor: 0, proven: new Set() };
 }
 
@@ -2695,6 +2712,122 @@ function deepSweep(jobs, budgetNodes, minLen, cap) {
   return pool;
 }
 
+// v6: polish rounds, strictly APPENDED after every v5 phase. The v5
+// pipeline runs completely untouched first, so every cube reproduces
+// its v5 length exactly; these rounds then attack target =
+// incumbent - 1 with fresh budget and can only replace a solution
+// with a strictly shorter, verified one. Per-cube lengths are
+// therefore monotone in this phase — every set's score can only
+// rise — which is exactly the guarantee the holdout bars want.
+// Rounds serve one improveCube attempt per live cube, worst first
+// (the v3 discipline: the longest incumbents carry the most score),
+// the view cursor rotating inside each attempt; a cube that proves
+// its target across all views retires. This phase also fixes a
+// scheduling starvation measured in v5: the deep sweeps serve one
+// cube to exhaustion at a time, so a set's second-longest cube (the
+// practice 18s) could see zero target-17 nodes while a sibling view
+// walk burned the pool. Node-count budgets: deterministic, as ever.
+function polishRounds(jobs, budgetNodes, cap) {
+  let pool = budgetNodes;
+  const tried = new Set();
+  while (pool > 0) {
+    let pick = -1;
+    for (let i = 0; i < jobs.length; i++) {
+      const st = jobs[i].state;
+      if (!st || st.done || st.best === null || tried.has(i)) continue;
+      if (pick === -1 || st.len > jobs[pick].state.len) pick = i;
+    }
+    if (pick === -1) {
+      // Every live cube has had its attempt at the current lengths:
+      // start a fresh round (shuffles and proofs reset the order).
+      tried.clear();
+      continue;
+    }
+    tried.add(pick);
+    const { spent } = improveCube(jobs[pick].cube, jobs[pick].state, Math.min(cap, pool));
+    pool -= spent;
+  }
+  return pool;
+}
+
+// v7: class focus, strictly appended after every earlier phase. The
+// earlier phases walk views and caps breadth-first, which is right for
+// the cheap shaves but cannot reach a deep split: measured on practice
+// i008 at target 17, phase-1 depths 9..13 complete in ~1.5M nodes
+// together while depth 14 alone costs more than 8M, and the view that
+// holds the 17 needs ~11M before its depth-14 walk finds it. So this
+// phase serves one cube at a time, worst incumbent first, walking that
+// cube's classes in ascending phase-1-bound order (the class closest to
+// the subgroup first: at target length T its deep splits are the
+// shallowest) with a cap sized to finish a deep layer. A class that
+// completes without a find is marked proven for the current target (and,
+// by the class equivalence, for its seven sibling views); a class that
+// eats its cap is marked cut and the cube moves on, so no class is
+// re-searched from scratch until the incumbent changes. Only strictly
+// shorter, verified solutions are accepted: the score can rise, never
+// fall.
+function classFocus(jobs, budgetNodes, cap) {
+  let pool = budgetNodes;
+  const pickable = (i) => {
+    const st = jobs[i].state;
+    if (!st || st.done || st.best === null) return false;
+    const target = st.len - 1;
+    if (!st.rank) {
+      st.rank = st.variants
+        .map((v, vi) => ({ vi, h: phase1Bound(v.c) }))
+        .sort((a, b) => a.h - b.h || a.vi - b.vi);
+    }
+    if (st.cutTarget !== target) { st.cut = new Set(); st.cutTarget = target; }
+    for (const o of st.rank) if (!st.proven.has(o.vi) && !st.cut.has(o.vi)) return true;
+    return false;
+  };
+  // Worst cube first and served until it retires: a cube's classes are
+  // walked in order (a cut class is not retried at this target), because a
+  // deep shave needs one class's tree finished, not six trees sampled.
+  while (pool > 0) {
+    for (;;) {
+      let pick = -1;
+      for (let i = 0; i < jobs.length; i++) {
+        if (!pickable(i)) continue;
+        if (pick === -1 || jobs[i].state.len > jobs[pick].state.len) pick = i;
+      }
+      if (pick === -1 || pool <= 0) break;
+      const job = jobs[pick], st = job.state;
+      const target = st.len - 1;
+      let vi = -1;
+      for (const o of st.rank) if (!st.proven.has(o.vi) && !st.cut.has(o.vi)) { vi = o.vi; break; }
+      if (vi === -1) continue;
+      const given = Math.min(cap, pool);
+      const budget = { left: given };
+      const v = st.variants[vi];
+      const r = tryTotal(v.c, target, budget);
+      const spent = given - Math.max(0, budget.left);
+      pool -= spent;
+      if (DEBUG_DEEP) console.error(`[focus] ${job.id} target=${target} vi=${vi} spent=${spent} result=${typeof r === 'object' ? 'found' : r}`);
+      if (typeof r === 'object') {
+        const cand = merged(mapSolution(v, r.moves));
+        if (isSolved(applyMoves(job.cube, cand)) && cand.length < st.len) {
+          st.best = cand;
+          st.len = cand.length;
+          st.proven.clear();
+          st.rank = null;
+          if (st.len <= st.lb) st.done = true;
+          continue;
+        }
+        st.proven.add(vi); // completed search, no improvement
+        continue;
+      }
+      if (r === 'proof') {
+        st.proven.add(vi);
+        if (st.proven.size >= st.variants.length) st.done = true;
+      } else {
+        st.cut.add(vi); // cap spent at this class: move to the next one
+      }
+    }
+  }
+  return pool;
+}
+
 // ---------------------------------------------------------------------------
 // Main: read every instance, solve, write every answer.
 // ---------------------------------------------------------------------------
@@ -2842,6 +2975,15 @@ function main() {
   pool = deepSweep(jobs, pool, 18, DEEP_CAP1);
   pool = deepSweep(jobs, pool, 18, DEEP_CAP2);
   breadthImprove(jobs, pool);
+  // v6 polish: strictly-appended, monotone rounds on any leftover and
+  // a reserved pool. Sized for wall margin: ~15M WASM nodes ≈ 6 s on
+  // the court box, leaving the set total (~28 s) at less than half of
+  // the 60 s hard limit even on a 2x slower grader.
+  polishRounds(jobs, envBudget('RUBIK_B_POLISH', 8_000_000), envBudget('RUBIK_B_POLISH_CAP', 3_000_000));
+  // v7: deep class focus (see the function). Sized so the whole set stays
+  // around 45 s of searching on the court box (< 60 s even at ~1.3x slower),
+  // with the peak memory unchanged (no new tables).
+  classFocus(jobs, envBudget('RUBIK_B_FOCUS', 40_000_000), envBudget('RUBIK_B_FOCUS_CAP', 14_000_000));
   if (DEBUG_DEEP) for (const job of jobs) console.error(`[deep-total] ${job.id} len=${job.state ? job.state.len : 'null'} deepSpent=${(job.state && job.state.deepSpent) || 0}`);
   const NAMES = ['', '2', "'"];
   for (const job of jobs) {

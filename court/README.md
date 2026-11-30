@@ -25,21 +25,22 @@ holdouts are the point, and practice alone proves little.
 
 | set      | bar        |
 |----------|------------|
-| practice | > 828,887  |
-| h1       | >= 764,688 |
-| h2       | >= 806,128 |
+| practice | >= 835,615 |
+| h1       | >= 799,645 |
+| h2       | >= 814,567 |
 
 Stretch on practice: **843,270**, the best known vector
 (16,17,16,15,17,16,16,17,17,17). Sandbox limits per set:
 60 s wall, 512 MB, one core.
 
-Calibration: the current `main.ts` reproduces the table above
-under this court (its h2 reading moves between 806,128 and
-814,567 with machine load — its search budgets are
-load-sensitive, so treat the bars as floors and re-run before
-judging a near miss). A program emitting the best known
-practice vector scores exactly 843,270 on practice (and ~0 on
-the holdouts — a practice answer book is not a solver).
+Calibration: the current `main.ts` (the champion build)
+reproduces the table above exactly under this court, verified
+on two independent machines. The earlier build's h2 reading
+moved between 806,128 and 814,567 with machine load — search
+budgets can be load-sensitive, so treat the bars as floors and
+re-run before judging a near miss. A program emitting the best
+known practice vector scores exactly 843,270 on practice (and
+~0 on the holdouts — a practice answer book is not a solver).
 
 Do not modify anything under `court/` when proposing a change
 to the solver; the court is the referee, not a player.

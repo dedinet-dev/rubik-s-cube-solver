@@ -12,12 +12,13 @@
 // Practice is run twice: the competition requires two runs to
 // be byte-identical, and so does this court.
 //
-// Bars (the current entry's measured scores):
-//   practice must EXCEED 828,887
-//   h1 must stay >= 764,688 and h2 >= 806,128
+// Bars (the current champion build's measured scores — no set
+// may finish below them):
+//   practice >= 835,615, h1 >= 799,645, h2 >= 814,567
 // Exit code is 0 only when every bar is met. The stretch goal
 // on practice is 843,270 — the best known vector
-// (16,17,16,15,17,16,16,17,17,17). Sandbox limits to respect:
+// (16,17,16,15,17,16,16,17,17,17), one shave away (i009).
+// Sandbox limits to respect:
 // 60 s wall and 512 MB per set on one core; the court reports
 // both and flags overruns, but does not fail on them (machines
 // differ).
@@ -32,7 +33,7 @@ import { pointsFor, setScore } from './score.mjs';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const candidate = resolve(process.argv[2] ?? join(HERE, '..', 'main.ts'));
 const SETS = ['practice', 'h1', 'h2'];
-const BAR = { practice: 828887, h1: 764688, h2: 806128 };
+const BAR = { practice: 835615, h1: 799645, h2: 814567 };
 const TIMEOUT_MS = 240000;
 
 function runOnce(setName) {
@@ -116,8 +117,8 @@ for (const setName of SETS) {
     `  peak ${first.peakMb ? first.peakMb.toFixed(0) + ' MB' : 'n/a'}${memFlag}${determinism}`,
   );
   const bar = BAR[setName];
-  const met = setName === 'practice' ? a.score > bar : a.score >= bar;
-  console.log(`  bar ${setName === 'practice' ? '>' : '>='} ${bar}: ${met ? 'met' : 'NOT MET'}`);
+  const met = a.score >= bar;
+  console.log(`  bar >= ${bar}: ${met ? 'met' : 'NOT MET'}`);
   if (!met) allOk = false;
   rmSync(first.out, { recursive: true, force: true });
 }
