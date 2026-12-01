@@ -33,7 +33,7 @@ import { pointsFor, setScore } from './score.mjs';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const candidate = resolve(process.argv[2] ?? join(HERE, '..', 'main.ts'));
 const SETS = ['practice', 'h1', 'h2'];
-const BAR = { practice: 835615, h1: 837345, h2: 841123 };
+const BAR = { practice: 835615, h1: 837345, h2: 855772 };
 const TIMEOUT_MS = 240000;
 
 function runOnce(setName) {

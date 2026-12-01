@@ -3240,6 +3240,54 @@ function preTurnLottery(jobs, budgetNodes, laneCap, improvement, split) {
   return pool;
 }
 
+// Round 3: partial searches of the six class representatives do not exhaust
+// their sibling rotations' move orders. Append a bounded sweep of all 48
+// rotation/inverse views at incumbent - 1, including 17-move incumbents that
+// the pre-turn lotteries leave alone. Keep every earlier phase intact.
+// Order views by strongest phase-1 bound first (view index breaks ties),
+// complementing the pre-turn lotteries' lowest-bound-first searches.
+// One shared pool bounds the no-find case; each cube receives one view per
+// round, worst incumbent first with input index breaking ties. A find serves
+// that cube for this sweep, so it cannot monopolize the remaining pool.
+function viewSweep(jobs, budgetNodes, cap) {
+  let pool = budgetNodes;
+  const work = jobs
+    .map((job, index) => ({ job, index }))
+    .filter(({ job }) => job.state && !job.state.done && job.state.best !== null &&
+      job.state.len >= 17 && job.state.allViews)
+    .sort((a, b) => b.job.state.len - a.job.state.len || a.index - b.index)
+    .map(({ job }) => ({
+      job, target: job.state.len - 1, found: false,
+      lanes: job.state.allViews.map((v, vi) => ({ v, vi }))
+        .sort((a, b) => b.v.p1 - a.v.p1 || a.vi - b.vi),
+    }));
+  for (let k = 0; k < 48 && pool > 0; k++) {
+    for (const w of work) {
+      if (pool <= 0) break;
+      if (w.found) continue;
+      const { job, target } = w, st = job.state, { v, vi } = w.lanes[k];
+      const given = Math.min(cap, pool), budget = { left: given };
+      const r = tryTotal(v.c, target, budget, v.p1 || 0);
+      const spent = given - Math.max(0, budget.left);
+      pool -= spent;
+      if (typeof r === 'object') {
+        const cand = merged(mapSolution(v, r.moves));
+        if (cand.length <= target && cand.length < st.len && isSolved(applyMoves(job.cube, cand))) {
+          st.best = cand;
+          st.len = cand.length;
+          st.proven.clear();
+          if (st.len <= st.lb) st.done = true;
+          w.found = true;
+        }
+      }
+      // Do not mix allViews indices with the six representative indices in
+      // st.proven. In particular, hitting a cap says nothing about a class.
+      if (DEBUG_DEEP) console.error(`[view-sweep] ${job.id} target=${target} vi=${vi} spent=${spent} pool=${pool} result=${w.found ? 'found' : r}`);
+    }
+  }
+  return pool;
+}
+
 // ---------------------------------------------------------------------------
 // Main: read every instance, solve, write every answer.
 // ---------------------------------------------------------------------------
@@ -3485,6 +3533,12 @@ function main() {
   NODE_PHASE = 'preturn';
   preTurnLottery(jobs, preTurnPool, 50_000, 1, false);
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] preturn=${PHASE_NODES.preturn || 0}`);
+  // Strictly appended: the 48M allowance is shared by the whole set, not
+  // multiplied by its cube count. No new tables or earlier-phase trims.
+  NODE_PHASE = 'views';
+  viewSweep(jobs, envBudget('RUBIK_B_VIEWS', 48_000_000), envBudget('RUBIK_B_VIEW_CAP', 2_000_000));
+  if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] views=${PHASE_NODES.views || 0}`);
+  stage('views');
   if (DEBUG_DEEP) for (const job of jobs) console.error(`[deep-total] ${job.id} len=${job.state ? job.state.len : 'null'} deepSpent=${(job.state && job.state.deepSpent) || 0}`);
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] total=${CHARGED_NODES}`);
   const NAMES = ['', '2', "'"];
