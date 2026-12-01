@@ -451,27 +451,34 @@ function buildMoveTables() {
 // Pruning tables by breadth-first search from the goal coordinate.
 // ---------------------------------------------------------------------------
 
-function bfsP1(xSize, moveX) {
-  // State (slice, x) at index slice * xSize + x; start (SLICE_GOAL, 0).
-  const size = NSLICE * xSize;
-  const dist = new Uint8Array(size).fill(255);
+// Expand a six-face mask to all three turns of each selected face.
+const FACE_MASK = new Uint32Array(64);
+for (let i = 1; i < 64; i++) FACE_MASK[i] = (FACE_MASK[i >> 1] << 3) | (i & 1 ? 7 : 0);
+
+function bfsP1(moveA, moveB, start, distOff, maskOff) {
+  const stride = moveB.length / 18, size = moveA.length / 18 * stride;
+  const dist = tableArray(Uint8Array, distOff, size).fill(255);
+  const masks = searchMemory && new Uint32Array(searchMemory.buffer, maskOff, size);
   const queue = new Int32Array(size);
   let head = 0, tail = 0;
-  const start = SLICE_GOAL * xSize;
   dist[start] = 0;
   queue[tail++] = start;
   while (head < tail) {
-    const levelEnd = tail;
-    const d = dist[queue[head]] + 1;
-    while (head < levelEnd) {
-      const idx = queue[head++];
-      const s = (idx / xSize) | 0, x = idx - s * xSize;
-      const sBase = s * 18, xBase = x * 18;
-      for (let m = 0; m < 18; m++) {
-        const nIdx = sliceMove[sBase + m] * xSize + moveX[xBase + m];
-        if (dist[nIdx] === 255) { dist[nIdx] = d; queue[tail++] = nIdx; }
-      }
+    const idx = queue[head++], h = dist[idx];
+    const a = (idx / stride | 0) * 18, b = (idx % stride) * 18;
+    let down = 0, same = 0, high = 0;
+    for (let m = 0; m < 18; m++) {
+      const child = moveA[a+m] * stride + moveB[b+m], nh = dist[child];
+      if (nh < h) { down |= 1 << m; high |= 1 << moveFace(m); }
+      if (nh <= h) same |= 1 << m;
+      else if (nh === 255) { dist[child] = h + 1; queue[tail++] = child; }
     }
+    // All four positions on a face-turn cycle are one move apart. A face
+    // with a descending move cannot ALSO have an ascending one. Store the
+    // low-shell moves and six flags rather than two full 18-bit masks:
+    // down = low & FACE_MASK[high]; nonascending = low | FACE_MASK[high].
+    // BFS has already discovered the entire <=h ball when idx is expanded.
+    if (masks) masks[idx] = (h << 24) | (high << 18) | down | (same & ~FACE_MASK[high]);
   }
   return dist;
 }
@@ -504,29 +511,11 @@ function bfsP2(moveP) {
 let pruneFS, pruneTS, pruneCS, pruneES, pruneFT;
 function buildTables() {
   buildMoveTables();
-  pruneFS = bfsP1(NFLIP, flipMove);
-  pruneTS = bfsP1(NTWIST, twistMove);
+  pruneFS = bfsP1(sliceMove, flipMove, SLICE_GOAL * NFLIP, Y.PRUNE_FS, Y.MASK_FS);
+  pruneTS = bfsP1(sliceMove, twistMove, SLICE_GOAL * NTWIST, Y.PRUNE_TS, Y.MASK_TS);
+  pruneFT = bfsP1(flipMove, twistMove, 0, Y.PRUNE_FT, Y.MASK_FT);
   pruneCS = bfsP2(cpMove);
   pruneES = bfsP2(epMove);
-  // Joint flip x twist distances: a third phase-1 bound that captures
-  // orientation correlations the two slice tables miss.
-  pruneFT = new Uint8Array(NFLIP * NTWIST).fill(255);
-  {
-    const queue = new Int32Array(NFLIP * NTWIST);
-    let qh = 0, qt = 0, dist = 0, levelEnd = 1;
-    pruneFT[0] = 0;
-    queue[qt++] = 0;
-    while (qh < qt) {
-      if (qh === levelEnd) { dist++; levelEnd = qt; }
-      const s = queue[qh++];
-      const flip = (s / NTWIST) | 0, twist = s - flip * NTWIST;
-      const fB = flip * 18, tB = twist * 18;
-      for (let m = 0; m < 18; m++) {
-        const ns = flipMove[fB + m] * NTWIST + twistMove[tB + m];
-        if (pruneFT[ns] === 255) { pruneFT[ns] = dist + 1; queue[qt++] = ns; }
-      }
-    }
-  }
   buildExactTable();
 }
 
@@ -547,13 +536,9 @@ function buildTables() {
 // startup): a symmetry's flip action separates as flipA[f] XOR flipB[s]
 // (verified exhaustively against the fully measured action in the
 // stage-2 harness), so derivation measures only 2048 + 495
-// representatives per symmetry; the BFS uses the band image of the table
-// itself as its visited structure (every depth <= 9 maps to a nonzero
-// band), writes stabiliser images at visit time in place of a completion
-// pass, and never materialises the depth-9 frontier. Measured on the
-// build box: ~17 s and ~300 MB peak for the standalone build, output
-// byte-identical to the stage-1 reference build (~40 s, ~730 MB), which
-// was itself verified against an independent A* oracle (100k samples).
+// representatives per symmetry. The BFS uses the distance nibbles as its
+// visited set (15 is unvisited), writes stabiliser images at visit time,
+// and never materialises the depth-9 frontier.
 // ---------------------------------------------------------------------------
 
 let exactP1 = null;      // nibble table over the folded space
@@ -730,16 +715,14 @@ function buildExactTable() {
         if (syms[si].twistSym[repList[ri]] === repList[ri]) stabData[cur[ri]++] = si;
   }
 
-  const band = new Uint8Array(Math.ceil(N / 4));
-  exactP1 = new Uint8Array(Math.ceil(N / 2)).fill(255);
+  const bytes = Math.ceil(N / 2);
+  exactP1 = tableArray(Uint8Array, Y.EXACT_P1, bytes).fill(255);
   const markVisited = (idx, d) => {
-    const b = d <= 7 ? 1 : d === 8 ? 2 : 3;
-    band[idx >> 2] |= b << (2 * (idx & 3));
     const hb = idx >> 1;
     if ((idx & 1) === 0) exactP1[hb] = (exactP1[hb] & 0xf0) | d;
     else exactP1[hb] = (exactP1[hb] & 0x0f) | (d << 4);
   };
-  const isVisited = (idx) => ((band[idx >> 2] >> (2 * (idx & 3))) & 3) !== 0;
+  const isVisited = idx => exactRawAt(idx) !== 15;
   const visit = (idx, ri, cf, cs, d) => {
     markVisited(idx, d);
     for (let k = stabStart[ri]; k < stabStart[ri + 1]; k++) {
@@ -841,35 +824,22 @@ function exactRawAt(idx) {
   return (idx & 1) === 0 ? b & 15 : b >> 4;
 }
 
-// The table's value at a state: exact distance 0..9, or 15 when the
-// state's phase-1 distance exceeds 9 (the table's depth floor is 10).
-// v5: the birth materialises only depths 0..8, so a raw 15 means
-// "9 or more"; the 9s are proven on demand by the neighbour check
-// (a state at distance >= 9 has a neighbour at distance 8 iff its own
-// distance is exactly 9) and memoised by table address.
-const exactLazyMemo = new Map();
+// The BFS materializes 0..8. Both engines share the remaining nibbles:
+// 15 = untested, 9 = proved by an 8-neighbor, 10 = proved >=10. Cache
+// both outcomes in place; no separate JS Map or repeated negative probes.
 function exactDistOf(t, f, s) {
   const idx = exactIdxOf(t, f, s);
   const v = exactRawAt(idx);
-  if (v <= 8) return v;
-  const memo = exactLazyMemo.get(idx);
-  if (memo !== undefined) return memo;
-  let res = 15;
+  if (v !== 15) return v;
+  let res = 10;
   const tB = t * 18, fB = f * 18, sB = s * 18;
   for (let m = 0; m < 18; m++) {
     const nIdx = exactIdxOf(twistMove[tB + m], flipMove[fB + m], sliceMove[sB + m]);
     if (exactRawAt(nIdx) === 8) { res = 9; break; }
   }
-  if (res === 9) {
-    // Write the proven 9 back into the table: later reads (and other
-    // states' neighbour checks, which only ever look for an 8) see the
-    // exact value directly. The BFS is long finished; nothing else
-    // writes the table.
-    const hb = idx >> 1;
-    if ((idx & 1) === 0) exactP1[hb] = (exactP1[hb] & 0xf0) | 9;
-    else exactP1[hb] = (exactP1[hb] & 0x0f) | (9 << 4);
-  }
-  if (exactLazyMemo.size < 100_000) exactLazyMemo.set(idx, res);
+  const hb = idx >> 1;
+  if ((idx & 1) === 0) exactP1[hb] = (exactP1[hb] & 0xf0) | res;
+  else exactP1[hb] = (exactP1[hb] & 0x0f) | (res << 4);
   return res;
 }
 
@@ -1165,14 +1135,19 @@ function solveCube(cube, firstBudget) {
   // solution set has the original's lengths, so each phase-1 distance is
   // admissible, and the max is the strongest one available.
   const allViews = buildAllVariants(cube);
-  for (const v of variants) v.p1 = phase1Minimal(v.c);
-  for (const v of allViews) v.p1 = phase1Minimal(v.c);
+  // The first three rotations are identity, A and B. G1-preserving
+  // siblings have the same phase-1 distance, but different DFS orders.
+  const classBound = [];
+  for (let i = 0; i < variants.length; i++) classBound[CLASS_ID_OF[i]] = variants[i].p1 = phase1Minimal(variants[i].c);
+  for (let i = 0; i < allViews.length; i++) allViews[i].p1 = classBound[CLASS_ID_OF[i]];
   const firstVariants = variants;
   // First solution: try every variant, keep the shortest mapped result.
-  let sol = null;
+  let sol = null, trialPool = 3 * firstBudget;
   for (const v of firstVariants) {
-    const b = { left: firstBudget };
+    if (!trialPool) break;
+    const given = Math.min(firstBudget, trialPool), b = { left: given };
     const s = solveFirst(v.c, b);
+    trialPool -= given - Math.max(0, b.left);
     if (s !== null) {
       const cand = merged(mapSolution(v, s));
       if (isSolved(applyMoves(cube, cand)) && (sol === null || cand.length < sol.length)) sol = cand;
@@ -1181,7 +1156,7 @@ function solveCube(cube, firstBudget) {
   if (sol === null) {
     // Fallback: one deep try on the plain cube before conceding a blank —
     // an unanswered cube is the worst outcome this entry can produce.
-    const b = { left: firstBudget * 8 };
+    const b = { left: firstBudget * 2 };
     const s = solveFirst(cube, b);
     if (s !== null) {
       const cand = merged(s);
@@ -1286,8 +1261,8 @@ function finGet(key) {
 }
 
 function buildFinishMap() {
-  finKeyLo = new Uint32Array(FIN_SIZE);
-  finLen = new Uint8Array(FIN_SIZE).fill(255);
+  finKeyLo = tableArray(Uint32Array, Y.FIN_KEY_LO, FIN_SIZE);
+  finLen = tableArray(Uint8Array, Y.FIN_LEN, FIN_SIZE).fill(255);
   const put = (key, len) => {
     let slot = finHash(key) & FIN_MASK;
     while (finLen[slot] !== 255) slot = (slot + 1) & FIN_MASK;
@@ -1524,17 +1499,9 @@ function addCharge(n) {
   PHASE_NODES[NODE_PHASE] = (PHASE_NODES[NODE_PHASE] || 0) + n;
 }
 
-function createWasmEngine(T) {
-// Hand-written WASM generator for the rubik two-phase search core.
-// Emits a module with dfs1 / dfs2 / phase2From / leafCoords plus the two
-// drivers tryTotal and solveFirst, mirroring the JS reference in
-// rubik-build/main.ts (same search order, same bounds, same budget
-// accounting) so node counts must match the JS search exactly.
-
-const NTWIST = 2187, NFLIP = 2048, NSLICE = 495, NPERM = 40320, NSPERM = 24;
-const P2MOVES_LIST = [0, 1, 2, 9, 10, 11, 4, 7, 13, 16];
-
-function layout(T) {
+// Size the module before the BFSes: build the two largest tables in their
+// final locations instead of keeping a second ~121 MiB copy at startup.
+function layout() {
   let p = 0;
   const L = {};
   const take = (name, bytes, align = 1) => {
@@ -1550,6 +1517,10 @@ function layout(T) {
   take('PRUNE_FS', NSLICE * NFLIP);
   take('PRUNE_TS', NSLICE * NTWIST);
   take('PRUNE_FT', NFLIP * NTWIST);
+  take('FACE_MASK', 64 * 4, 4);
+  take('MASK_FS', NSLICE * NFLIP * 4, 4);
+  take('MASK_TS', NSLICE * NTWIST * 4, 4);
+  take('MASK_FT', NFLIP * NTWIST * 4, 4);
   take('PRUNE_CS', NSPERM * NPERM);
   take('PRUNE_ES', NSPERM * NPERM);
   take('EXACT_P1', 168 * NFLIP * NSLICE / 2);
@@ -1558,15 +1529,20 @@ function layout(T) {
   take('FLIP_A', 16 * NFLIP * 2, 2);
   take('FLIP_B', 16 * NSLICE * 2, 2);
   take('SLICE_SYM', 16 * NSLICE * 2, 2);
-  take('FIN_KEY_LO', T.finSize * 4, 4);
-  take('FIN_LEN', T.finSize);
+  take('FIN_KEY_LO', FIN_SIZE * 4, 4);
+  take('FIN_LEN', FIN_SIZE);
   // Small raw-coordinate ball: prefiltered child masks for the hot
   // last five levels, stored directly in the module (no second copy).
   take('P1_NEAR', (1 << 18) * 12, 4);
+  // CSR lists of five-move paths from a raw phase-1 state into G1.
+  // Last move is a side quarter turn (earlier splits cover subgroup moves).
+  take('TAIL_START', ((1 << 18) + 1) * 4, 4);
+  take('TAIL_MOVES', 8 * 15 ** 4 * 4, 4);
   take('ALLOW_MASK', 7 * 4, 4);
   take('FOUR_MOVE', 495 * 24 * 18 * 2, 2);
   take('MERGE_EP', 70 * 24 * 24 * 2, 2);
-  take('ROOT_PERMS', 4 * 4, 4);
+  // Four permutation coordinates per depth, populated lazily at leaves.
+  take('PERM_STACK', 64 * 4 * 4, 4);
   take('LEFT_CP', 4 * NPERM * 2, 2);
   take('LEFT_EP', 4 * NPERM * 2, 2);
   take('LEFT_SP', 4 * 24 * 2, 2);
@@ -1592,10 +1568,14 @@ function layout(T) {
   L.PAGES = Math.ceil(p / 65536) + 2;
   return L;
 }
-// v5: the layout is computed inside createWasmEngine (assigned to Y
-// before the module is built) because two regions — the finish map
-// and the endings cache — are sized by tables built at startup.
-let Y = null;
+const Y = layout();
+let searchMemory = null;
+function tableArray(Type, offset, length) {
+  return searchMemory ? new Type(searchMemory.buffer, offset, length) : new Type(length);
+}
+
+function createWasmEngine(T) {
+const P2MOVES_LIST = P2MOVES;
 
 // ---- assembler ----
 function uleb(n) {
@@ -1629,7 +1609,7 @@ const OP = {
   'i32.lt_u': 0x49, 'i32.gt_s': 0x4a, 'i32.gt_u': 0x4b, 'i32.le_s': 0x4c, 'i32.ge_s': 0x4e,
   'i64.le_s': 0x57, 'i64.eq': 0x51,
   'i32.add': 0x6a, 'i32.sub': 0x6b, 'i32.mul': 0x6c, 'i32.div_s': 0x6d,
-  'i32.ctz': 0x68, 'i32.rem_s': 0x6f, 'i32.shr_u': 0x76, 'i32.and': 0x71, 'i32.or': 0x72, 'i32.xor': 0x73,
+  'i32.ctz': 0x68, 'i32.shl': 0x74, 'i32.rem_s': 0x6f, 'i32.shr_u': 0x76, 'i32.and': 0x71, 'i32.or': 0x72, 'i32.xor': 0x73,
   'i64.add': 0x7c, 'i64.sub': 0x7d, 'i64.mul': 0x7e, 'i64.shr_u': 0x88,
   'i32.wrap_i64': 0xa7, 'i64.extend_i32_s': 0xac, 'i64.extend_i32_u': 0xad,
 };
@@ -1680,7 +1660,7 @@ const BR = (d) => ['br', d], BRIF = (d) => ['br_if', d];
 
 const GB_BUDGET = 0, GB_P2FD = 1, GB_LEAFD = 2, GB_MODE = 3, GB_TLIMIT = 4,
   GB_LCP = 5, GB_LEP = 6, GB_LSP = 7, GB_P2LEN = 8, GB_FLIP = 9, GB_TWIST = 10, GB_SLICE = 11;
-const GB_PAIR = 12, GB_ALT = 13;
+const GB_PAIR = 12, GB_ALT = 13, GB_VALID = 14; // last valid permutation-stack depth
 const F_PERMCOORD = 0, F_SLICEOF = 1, F_TWISTOF = 2, F_FLIPOF = 3, F_LEAF = 4,
   F_DFS2 = 5, F_P2FROM = 6, F_DFS1 = 7, F_TRYTOTAL = 8, F_SOLVEFIRST = 9,
   F_FINGET = 10, F_FINDESC = 11, F_RESOLVE9 = 12;
@@ -1855,8 +1835,8 @@ function fnFinDesc() {
   return encFn(body, Array(12).fill(I32));
 }
 // ---- resolve9(t=0 f=1 s=2) -> i32: resolve a raw-15 exact-table
-// entry: 9 iff one of the state's 18 neighbours reads 8 (writing the
-// proven 9 back into EXACT_P1), else 15. Mirrors the JS lazy rule.
+// entry: cache 9 iff one of the state's 18 neighbours reads 8; cache
+// the floor 10 otherwise. Mirrors the JS lazy rule.
 // locals 3=idx 4=raw 5=m 6=nt 7=nf 8=ns 9=nidx 10=aS 11=bS 12=byt ----
 function fnResolve9() {
   const t = 0, f = 1, s = 2, idx = 3, raw = 4, m = 5, nt = 6, nf = 7, ns = 8, nidx = 9, aS = 10, bS = 11, byt = 12;
@@ -1872,7 +1852,7 @@ function fnResolve9() {
     ...foldedIdxE([L(t)], [L(f)], [L(s)], scrA, scrB), LS(idx),
     ...rawOf(idx), LS(raw),
     L(raw), C(15), 'i32.ne', IF, L(raw), 'return', END,
-    C(0), LS(m),
+    C(10), LS(raw), C(0), LS(m),
     ...forLoop(
       [L(m), C(18), 'i32.ge_s'],
       [
@@ -1881,18 +1861,13 @@ function fnResolve9() {
         ...moveLookup(Y.SLICE_MOVE, s, m), LS(ns),
         L(m), C(1), 'i32.add', LS(m),
         ...foldedIdxE([L(nt)], [L(nf)], [L(ns)], scrA, scrB), LS(nidx),
-        ...rawOf(nidx), C(8), 'i32.eq',
-        IF,
-          L(idx), C(2), 'i32.div_s', LD8(Y.EXACT_P1), LS(byt),
-          L(idx), C(1), 'i32.and',
-          IF, L(byt), C(15), 'i32.and', C(144), 'i32.or', LS(byt),
-          ELSE, L(byt), C(240), 'i32.and', C(9), 'i32.or', LS(byt),
-          END,
-          L(idx), C(2), 'i32.div_s', L(byt), ST8(Y.EXACT_P1),
-          C(9), 'return',
-        END,
+        ...rawOf(nidx), C(8), 'i32.eq', IF, C(9), LS(raw), BR(2), END,
       ]),
-    C(15),
+    L(idx), C(1), 'i32.shr_u', LD8(Y.EXACT_P1), LS(byt),
+    L(idx), C(1), 'i32.and',
+    IF, L(byt), C(15), 'i32.and', L(raw), C(16), 'i32.mul', 'i32.or', LS(byt),
+    ELSE, L(byt), C(240), 'i32.and', L(raw), 'i32.or', LS(byt), END,
+    L(idx), C(1), 'i32.shr_u', L(byt), ST8(Y.EXACT_P1), L(raw),
   ];
   return encFn(body, Array(10).fill(I32));
 }
@@ -1986,17 +1961,21 @@ function fnLeaf() {
     // compact move tables instead of replaying 40 cubie fields and
     // re-ranking all three permutations at each subgroup crossing.
     G(GB_MODE), IF,
-      C(0), LD32(Y.ROOT_PERMS), LS(cur), C(0), LD32(Y.ROOT_PERMS+4), LS(nxt),
-      C(0), LD32(Y.ROOT_PERMS+8), LS(src), C(0), LD32(Y.ROOT_PERMS+12), LS(tmp),
-      C(1), LS(d),
-      ...forLoop([L(d), L(depth), 'i32.gt_s'], [
-        L(d), C(4), 'i32.mul', LD32(Y.P1MOVE), LS(m),
+      // Sibling leaves share the prefix before their first changed move.
+      // Only materialize permutation coordinates along the changed suffix.
+      G(GB_VALID), LS(d), L(d), C(16), 'i32.mul', LS(i),
+      L(i), LD32(Y.PERM_STACK), LS(cur), L(i), LD32(Y.PERM_STACK+4), LS(nxt),
+      L(i), LD32(Y.PERM_STACK+8), LS(src), L(i), LD32(Y.PERM_STACK+12), LS(tmp),
+      ...forLoop([L(d), L(depth), 'i32.ge_s'], [
+        L(d), C(1), 'i32.add', LS(d), L(d), C(4), 'i32.mul', LD32(Y.P1MOVE), LS(m),
         ...moveLookup(Y.CP_MOVE, cur, m), LS(cur),
         ...moveLookup(Y.FOUR_MOVE, nxt, m), LS(nxt),
         ...moveLookup(Y.FOUR_MOVE, src, m), LS(src),
         ...moveLookup(Y.FOUR_MOVE, tmp, m), LS(tmp),
-        L(d), C(1), 'i32.add', LS(d),
-      ]),
+        L(d), C(16), 'i32.mul', LS(i),
+        L(i), L(cur), ST32(Y.PERM_STACK), L(i), L(nxt), ST32(Y.PERM_STACK+4),
+        L(i), L(src), ST32(Y.PERM_STACK+8), L(i), L(tmp), ST32(Y.PERM_STACK+12),
+      ]), L(depth), GS(GB_VALID),
       L(cur), GS(GB_LCP), L(tmp), C(24), 'i32.rem_s', GS(GB_LSP),
       L(nxt), C(24), 'i32.mul', L(src), C(24), 'i32.rem_s', 'i32.add', C(2), 'i32.mul', LD16(Y.MERGE_EP), GS(GB_LEP),
       'return', END,
@@ -2106,6 +2085,10 @@ function fnDfs2() {
                 L(fel), LS(hc),
                 L(depth), C(1), 'i32.add', L(hc), 'i32.add', L(limit), 'i32.le_s', LS(pass),
               END,
+            ELSE,
+              // A miss is also a bound: all finishes of <=8 moves are
+              // in the ball. No face merge remains inside this DFS.
+              L(limit), L(depth), 'i32.sub', C(1 + FIN_DEPTH), 'i32.gt_s', LS(pass),
             END,
           END,
           L(pass),
@@ -2137,11 +2120,10 @@ function fnP2From() {
       ]),
   ];
   const body = [
-    G(GB_PAIR), IF,
-      // One possible merge at the phase boundary is worth one ply.
-      ...p2Bound(cp, ep, sp, h, tmp),
-      L(h), L(limit), C(1), 'i32.add', 'i32.gt_s', IF, C(0), 'return', END,
-    END,
+    // Most late splits leave only a few moves. Check cheap projections
+    // before probing the large finish hash; allow the boundary merge.
+    L(sp), C(NPERM), 'i32.mul', L(cp), 'i32.add', LD8(Y.PRUNE_CS), L(limit), C(1), 'i32.add', 'i32.gt_s', IF, C(0), 'return', END,
+    L(sp), C(NPERM), 'i32.mul', L(ep), 'i32.add', LD8(Y.PRUNE_ES), L(limit), C(1), 'i32.add', 'i32.gt_s', IF, C(0), 'return', END,
     // v5 finish-map fast path: where the map reaches, the finish
     // length is exact — no loose-bound DFS at all. A state at exact
     // length ell <= limit is finished by greedy descent (budget
@@ -2271,6 +2253,19 @@ function fnDfs1() {
   const base = 8, k = 9, m = 10, f = 11, r = 12, tmp = 13, count = 14, d = 15, ff = 16;
   const nflip = 17, ntwist = 18, nslice = 19, hc = 20, pass = 21;
   const eidx = 22, ev = 23, feA = 24, feB = 25;
+  // Before changing a path, invalidate precisely its cached suffix.
+  const trimPrefix = [L(depth), G(GB_VALID), 'i32.lt_s', IF, L(depth), GS(GB_VALID), END];
+  // A projected bound can restrict children only with zero or one ply of
+  // slack. Decode the masks produced by bfsP1 directly at the parent.
+  const project = (off, a, b, stride) => [
+    L(a), C(stride), 'i32.mul', L(b), 'i32.add', C(4), 'i32.mul', LD32(off), LS(tmp),
+    L(tmp), C(24), 'i32.shr_u', LS(ev),
+    L(d), L(ev), C(1), 'i32.add', 'i32.le_s', IF,
+      L(tmp), C(18), 'i32.shr_u', C(63), 'i32.and', C(4), 'i32.mul', LD32(Y.FACE_MASK), LS(base),
+      L(d), L(ev), 'i32.eq', IF, L(count), L(tmp), L(base), 'i32.and', 'i32.and', LS(count),
+      ELSE, L(count), L(tmp), L(base), 'i32.or', 'i32.and', LS(count), END,
+    END,
+  ];
   const body = [
     ...budgetCheck(),
     // leaf?
@@ -2328,6 +2323,26 @@ function fnDfs1() {
         L(k), C(12), 'i32.mul', C(Y.P1_NEAR), 'i32.add', LS(base),
         L(base), LD32(), L(eidx), C(1), 'i32.add', 'i32.eq', BRIF(1),
         L(k), C(1), 'i32.add', C(0x3ffff), 'i32.and', LS(k), BR(0), END, END,
+      // At five plies, jump directly to each compatible subgroup leaf.
+      // Prefix nodes and tested leaves still consume the caller's budget.
+      // solveFirst (non-exact phase-1 depth) needs the original short walk.
+      L(d), C(5), 'i32.eq', L(exactLeaf), 'i32.and', IF,
+        L(k), C(4), 'i32.mul', LD32(Y.TAIL_START+4), LS(count),
+        L(k), C(4), 'i32.mul', LD32(Y.TAIL_START), LS(k),
+        L(prevFace), C(1), 'i32.add', C(4), 'i32.mul', LD32(Y.ALLOW_MASK), LS(pass),
+        ...forLoop([L(k), L(count), 'i32.ge_s'], [
+          L(k), C(4), 'i32.mul', LD32(Y.TAIL_MOVES), LS(tmp),
+          L(k), C(1), 'i32.add', LS(k),
+          L(pass), C(1), L(tmp), C(20), 'i32.shr_u', 'i32.shl', 'i32.and', IF,
+            ...trimPrefix,
+            ...[20,15,10,5,0].flatMap((shift,i) => [
+              L(depth), C(i+1), 'i32.add', C(4), 'i32.mul',
+              L(tmp), C(shift), 'i32.shr_u', C(31), 'i32.and', ST32(Y.P1MOVE),
+            ]),
+            C(0), C(0), C(SLICE_GOAL), L(limit), L(limit), L(tmp), C(31), 'i32.and', C(3), 'i32.div_s', C(1), C(0),
+            CALL(F_DFS1), LS(r), L(r), IF, L(r), 'return', END,
+          END,
+        ]), C(0), 'return', END,
       L(base), LD32(4), LS(tmp), L(tmp), C(18), 'i32.shr_u', LS(ev),
       L(prevFace), C(1), 'i32.add', C(4), 'i32.mul', LD32(Y.ALLOW_MASK), LS(count),
       L(d), L(ev), 'i32.eq', IF,
@@ -2339,84 +2354,36 @@ function fnDfs1() {
         ...moveLookup(Y.FLIP_MOVE, flip, m), LS(nflip),
         ...moveLookup(Y.TWIST_MOVE, twist, m), LS(ntwist),
         ...moveLookup(Y.SLICE_MOVE, slice, m), LS(nslice),
-        L(depth), C(1), 'i32.add', C(4), 'i32.mul', L(m), ST32(Y.P1MOVE),
+        ...trimPrefix, L(depth), C(1), 'i32.add', C(4), 'i32.mul', L(m), ST32(Y.P1MOVE),
         L(nflip), L(ntwist), L(nslice), L(depth), C(1), 'i32.add', L(limit), L(m), C(3), 'i32.div_s', L(exactLeaf),
         L(nflip), L(ntwist), 'i32.or', L(nslice), C(SLICE_GOAL), 'i32.xor', 'i32.or',
         CALL(F_DFS1), LS(r), L(r), IF, L(r), 'return', END,
       ]),
       C(0), 'return', END,
-    L(prevFace), C(1), 'i32.add', C(37), 'i32.mul', C(Y.ALLOW1), 'i32.add', LS(base),
-    L(base), LD8(), LS(count),
-    C(0), LS(k),
-    ...forLoop(
-      [L(k), L(count), 'i32.ge_s'],
-      [
-        L(base), C(1), 'i32.add', L(k), C(2), 'i32.mul', 'i32.add', LD8(), LS(m),
-        L(base), C(2), 'i32.add', L(k), C(2), 'i32.mul', 'i32.add', LD8(), LS(f),
-        L(k), C(1), 'i32.add', LS(k),
-        ...moveLookup(Y.FLIP_MOVE, flip, m), LS(nflip),
-        ...moveLookup(Y.TWIST_MOVE, twist, m), LS(ntwist),
-        ...moveLookup(Y.SLICE_MOVE, slice, m), LS(nslice),
-        // cascade: FS
-        L(nslice), C(NFLIP), 'i32.mul', L(nflip), 'i32.add', LD8(Y.PRUNE_FS), LS(hc),
-        L(depth), C(1), 'i32.add', L(hc), 'i32.add', L(limit), 'i32.le_s', LS(pass),
-        L(pass),
-        IF,
-          // TS
-          L(nslice), C(NTWIST), 'i32.mul', L(ntwist), 'i32.add', LD8(Y.PRUNE_TS), LS(tmp),
-          L(tmp), L(hc), 'i32.gt_s',
-          IF,
-            L(tmp), LS(hc),
-            L(depth), C(1), 'i32.add', L(hc), 'i32.add', L(limit), 'i32.le_s', LS(pass),
-          END,
-        END,
-        L(pass),
-        IF,
-          // FT
-          L(nflip), C(NTWIST), 'i32.mul', L(ntwist), 'i32.add', LD8(Y.PRUNE_FT), LS(tmp),
-          L(tmp), L(hc), 'i32.gt_s',
-          IF,
-            L(tmp), LS(hc),
-            L(depth), C(1), 'i32.add', L(hc), 'i32.add', L(limit), 'i32.le_s', LS(pass),
-          END,
-        END,
-        L(pass),
-        IF,
-          // EXACT (consulted last, on cascade survivors only): the true
-          // distance when the table resolves the child, else floor 10.
-          ...foldedIdxE([L(ntwist)], [L(nflip)], [L(nslice)],
-            { ld: [L(feA)], st: [LS(feA)] }, { ld: [L(feB)], st: [LS(feB)] }), LS(eidx),
-          L(eidx), C(2), 'i32.div_s', LD8(Y.EXACT_P1), LS(ev),
-          L(eidx), C(1), 'i32.and',
-          IF, L(ev), C(16), 'i32.div_s', LS(ev), END,
-          L(ev), C(15), 'i32.and', LS(ev),
-          // v5 lazy birth: a raw 15 is "9 or >= 10". Resolve it only
-          // where the distinction can change this prune — when the
-          // child's remaining budget is exactly 9 (childDepth + 9 <=
-          // limit but childDepth + 10 > limit). For remaining < 9
-          // both readings prune; for remaining > 9 both pass, and
-          // the value handed down feeds only the child's leaf test,
-          // which the cascade recomputes exactly at the goal.
-          L(ev), C(15), 'i32.eq', L(limit), L(depth), 'i32.sub', C(1), 'i32.sub', C(9), 'i32.eq', 'i32.and',
-          IF, L(ntwist), L(nflip), L(nslice), CALL(F_RESOLVE9), LS(ev), END,
-          L(ev), C(9), 'i32.le_s',
-          IF, L(ev), LS(tmp),
-          ELSE, C(10), LS(tmp),
-          END,
-          L(tmp), L(hc), 'i32.gt_s',
-          IF,
-            L(tmp), LS(hc),
-            L(depth), C(1), 'i32.add', L(hc), 'i32.add', L(limit), 'i32.le_s', LS(pass),
-          END,
-        END,
-        L(pass),
-        IF,
-          L(depth), C(1), 'i32.add', C(4), 'i32.mul', L(m), ST32(Y.P1MOVE),
-          L(nflip), L(ntwist), L(nslice), L(depth), C(1), 'i32.add', L(limit), L(f), L(exactLeaf), L(hc),
-          CALL(F_DFS1), LS(r),
-          L(r), IF, L(r), 'return', END,
-        END,
-      ]),
+    L(prevFace), C(1), 'i32.add', C(4), 'i32.mul', LD32(Y.ALLOW_MASK), LS(count),
+    ...project(Y.MASK_FS, slice, flip, NFLIP),
+    ...project(Y.MASK_TS, slice, twist, NTWIST),
+    ...project(Y.MASK_FT, flip, twist, NTWIST),
+    ...forLoop([L(count), 'i32.eqz'], [
+      L(count), 'i32.ctz', LS(m), L(count), L(count), C(1), 'i32.sub', 'i32.and', LS(count),
+      ...moveLookup(Y.FLIP_MOVE, flip, m), LS(nflip),
+      ...moveLookup(Y.TWIST_MOVE, twist, m), LS(ntwist),
+      ...moveLookup(Y.SLICE_MOVE, slice, m), LS(nslice),
+      // At >=10 remaining the exact table's capped bound cannot prune.
+      L(d), C(10), 'i32.le_s', IF,
+        ...foldedIdxE([L(ntwist)], [L(nflip)], [L(nslice)],
+          { ld: [L(feA)], st: [LS(feA)] }, { ld: [L(feB)], st: [LS(feB)] }), LS(eidx),
+        L(eidx), C(1), 'i32.shr_u', LD8(Y.EXACT_P1),
+        L(eidx), C(1), 'i32.and', C(4), 'i32.mul', 'i32.shr_u', C(15), 'i32.and', LS(ev),
+        L(ev), C(15), 'i32.eq', L(d), C(10), 'i32.eq', 'i32.and',
+        IF, L(ntwist), L(nflip), L(nslice), CALL(F_RESOLVE9), LS(ev), END,
+        L(ev), L(d), 'i32.ge_s', BRIF(1), // continue loop
+      END,
+      ...trimPrefix, L(depth), C(1), 'i32.add', C(4), 'i32.mul', L(m), ST32(Y.P1MOVE),
+      L(nflip), L(ntwist), L(nslice), L(depth), C(1), 'i32.add', L(limit), L(m), C(3), 'i32.div_s', L(exactLeaf),
+      L(nflip), L(ntwist), 'i32.or', L(nslice), C(SLICE_GOAL), 'i32.xor', 'i32.or',
+      CALL(F_DFS1), LS(r), L(r), IF, L(r), 'return', END,
+    ]),
     C(0),
   ];
   return encFn(body, Array(18).fill(I32));
@@ -2425,7 +2392,7 @@ function fnDfs1() {
 function fnTryTotal() {
   const limit = 0, start = 1, h1 = 2, n1 = 3, r = 4, tmp = 5;
   const body = [
-    C(1), GS(GB_MODE), L(limit), GS(GB_TLIMIT),
+    C(1), GS(GB_MODE), C(0), GS(GB_VALID), L(limit), GS(GB_TLIMIT),
     ...targetCoords(),
     ...p1Bound(h1, tmp),
     // A precomputed exact phase-1 distance can exceed the table floor;
@@ -2560,7 +2527,7 @@ function buildModule() {
   };
   const globals = [
     [I64, 1, 0x42, ...sleb(0), 0x0b],
-    ...Array.from({ length: GB_ALT }, () => [I32, 1, 0x41, ...sleb(0), 0x0b]),
+    ...Array.from({ length: GB_VALID }, () => [I32, 1, 0x41, ...sleb(0), 0x0b]),
   ];
   const exports_ = [
     [...encName('mem'), 0x02, 0],
@@ -2577,8 +2544,8 @@ function buildModule() {
   const mod = [
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     ...section(1, vec(types)),
+    ...section(2, vec([[...encName('env'), ...encName('mem'), 0x02, 0, ...uleb(Y.PAGES)]])),
     ...section(3, vec(typeIdx.map((t) => uleb(t)))),
-    ...section(5, vec([[...uleb(0), ...uleb(Y.PAGES)]])), // memory: flags 0, min pages
     ...section(6, vec(globals)),
     ...section(7, vec(exports_)),
     ...section(10, vec(bodies)),
@@ -2626,12 +2593,8 @@ function fillMemory(mem, T, helpers) {
     u16[Y.LEFT_SP/2+j*24+i] = permCoord(perms[i].map(x => halfTurns[j].ep[x+8]-8), 4);
   put16(Y.EP_MOVE, T.epMove);
   put16(Y.SP_MOVE, T.spMove);
-  u8.set(T.pruneFS, Y.PRUNE_FS);
-  u8.set(T.pruneTS, Y.PRUNE_TS);
-  u8.set(T.pruneFT, Y.PRUNE_FT);
   u8.set(T.pruneCS, Y.PRUNE_CS);
   u8.set(T.pruneES, Y.PRUNE_ES);
-  u8.set(T.exactP1, Y.EXACT_P1);
   u8.set(T.symOf, Y.SYM_OF);
   new Int32Array(mem.buffer).set(T.repIdxOf, Y.REP_IDX / 4);
   put16(Y.FLIP_A, T.flipA);
@@ -2709,8 +2672,32 @@ function fillMemory(mem, T, helpers) {
     near[slot+1] |= down;
     near[slot+2] = same;
   }
-  u32.set(T.finKeyLo, Y.FIN_KEY_LO / 4);
-  u8.set(T.finLen, Y.FIN_LEN);
+  // Reverse-enumerate canonical tails once. A terminal G1 move can be
+  // shifted into phase 2: tryTotal already visited the shorter phase-1
+  // split. Prepending moves checks the canonical face order backwards.
+  const starts = new Uint32Array(mem.buffer, Y.TAIL_START, (1 << 18) + 1);
+  const tails = new Uint32Array(mem.buffer, Y.TAIL_MOVES, 8 * 15 ** 4);
+  const enumerate = (emit, t, f, s, innerFace, len, packed) => {
+    if (len === 5) {
+      emit(slotOf((t * 2048 + f) * 495 + s) / 3, packed);
+      return;
+    }
+    for (let m = 0; m < 18; m++) {
+      const face = moveFace(m);
+      if (len === 0 && (face % 3 === 0 || m % 3 === 1)) continue;
+      if (face === innerFace || (face % 3 === innerFace % 3 && face > innerFace)) continue;
+      const inv = 3 * face + 2 - m % 3;
+      enumerate(emit, T.twistMove[t*18+inv], T.flipMove[f*18+inv], T.sliceMove[s*18+inv],
+        face, len + 1, packed | (m << (5 * len)));
+    }
+  };
+  enumerate(slot => starts[slot+1]++, 0, 0, SLICE_GOAL, -1, 0, 0);
+  for (let i = 1; i < starts.length; i++) starts[i] += starts[i-1];
+  const cursor = starts.slice();
+  enumerate((slot, packed) => { tails[cursor[slot]++] = packed; }, 0, 0, SLICE_GOAL, -1, 0, 0);
+  for (let i = 0; i+1 < starts.length; i++) if (starts[i+1] > starts[i]+1)
+    tails.subarray(starts[i], starts[i+1]).sort(); // forward DFS order
+  u32.set(FACE_MASK, Y.FACE_MASK / 4);
 }
 
 // Four labelled edges: a combination rank for their positions and a
@@ -2726,7 +2713,7 @@ function fourOf(ep, first) {
 
 function setTarget(mem, cube) {
   const u8 = new Uint8Array(mem.buffer);
-  new Uint32Array(mem.buffer, Y.ROOT_PERMS, 4).set([
+  new Uint32Array(mem.buffer, Y.PERM_STACK, 4).set([
     permCoord(cube.cp, 8), fourOf(cube.ep, 0), fourOf(cube.ep, 4), fourOf(cube.ep, 8),
   ]);
   u8.set(cube.cp, Y.TARGET);
@@ -2743,10 +2730,8 @@ function readOut(mem) {
   return moves;
 }
 
-  Y = layout(T);
-  const bytes = buildModule();
-  const mod = new WebAssembly.Module(bytes);
-  const inst = new WebAssembly.Instance(mod, {});
+  const mod = new WebAssembly.Module(buildModule());
+  const inst = new WebAssembly.Instance(mod, { env: { mem: searchMemory } });
   const ex = inst.exports;
   const Cnk = [];
   for (let n = 0; n <= 12; n++) { Cnk.push(new Array(13).fill(0)); Cnk[n][0] = 1; for (let k = 1; k <= n; k++) Cnk[n][k] = Cnk[n - 1][k - 1] + Cnk[n - 1][k]; }
@@ -2778,12 +2763,10 @@ function readOut(mem) {
 function initWasm() {
   try {
     wasmEngine = createWasmEngine({
-      pruneFS, pruneTS, pruneFT, pruneCS, pruneES,
-      twistMove, flipMove, sliceMove, cpMove, epMove, spMove, MOVES,
-      exactP1, symOf: symOfT, repIdxOf: repIdxOfT,
+      pruneCS, pruneES, twistMove, flipMove, sliceMove, cpMove, epMove, spMove, MOVES,
+      symOf: symOfT, repIdxOf: repIdxOfT,
       flipA: flipAAll, flipB: flipBAll, sliceSym: sliceSymAll,
       symIdIndex,
-      finKeyLo, finLen,
       finSize: FIN_SIZE,
     });
   } catch { wasmEngine = null; }
@@ -2816,8 +2799,8 @@ function tryTotal(cube, limit, budget, start = 0) {
 // mechanism allocates work on any fresh set from the same generator.
 // ---------------------------------------------------------------------------
 
-let DEEP_CAP1 = 46_000_000;  // first deep sweep's per-view cap (JS units)
-let DEEP_CAP2 = 116_000_000; // second deep sweep's per-view cap
+const DEEP_CAP1 = envBudget('RUBIK_B_CAP1', 1_700_000);
+const DEEP_CAP2 = envBudget('RUBIK_B_CAP2', 4_000_000);
 
 // Round-4 instrumentation (env-gated, no behavioural effect when off):
 // per-attempt deep-phase accounting on stderr when RUBIK_DEBUG=1.
@@ -2936,6 +2919,7 @@ function polishRounds(jobs, budgetNodes, cap) {
     if (pick === -1) {
       // Every live cube has had its attempt at the current lengths:
       // start a fresh round (shuffles and proofs reset the order).
+      if (!tried.size) break; // no live cube, even at the start of a round
       tried.clear();
       continue;
     }
@@ -2987,7 +2971,7 @@ function classFocus(jobs, budgetNodes, cap) {
         if (!pickable(i)) continue;
         if (pick === -1 || jobs[i].state.len > jobs[pick].state.len) pick = i;
       }
-      if (pick === -1 || pool <= 0) break;
+      if (pick === -1 || pool <= 0) return pool;
       const job = jobs[pick], st = job.state;
       const target = st.len - 1;
       let vi = -1;
@@ -3061,6 +3045,7 @@ function laneSweep(jobs, budgetNodes, cap) {
             st.len = cand.length;
             st.laneUsed = new Set();
             st.laneTarget = null;
+            st.lastLane = vi;
             st.proven.clear();
             if (st.len <= st.lb) st.done = true;
           } else {
@@ -3091,8 +3076,8 @@ function laneSweep(jobs, budgetNodes, cap) {
 // related trees.  Their exact phase-1 lower bounds rank the trees without
 // assuming anything about a particular cube: a lower phase-1 bound leaves
 // more of the total length for the finish and tends to expose the split
-// earlier.  A 500k cap exposes the measured split in under 400k nodes while
-// keeping a failed 48-lane sweep bounded at 24M nodes (rather than 45M).
+// earlier. Both each lane and the entire set have hard node ceilings;
+// exhausting a lane never increases the shared pool.
 function deepLane(jobs, budgetNodes, laneCap) {
   let pool = budgetNodes;
   const ordered = jobs
@@ -3151,7 +3136,7 @@ function deepLane(jobs, budgetNodes, laneCap) {
     // pool still bounds the entire lane.
     if (!foundLane && pool > 0 && st.len - 2 >= DEEPLANE_MIN_TARGET) {
       const v = st.variants[3];
-      const given = pool;
+      const given = Math.min(laneCap, pool);
       const budget = { left: given };
       const r = tryTotal(v.c, st.len - 2, budget, v.p1 || 0);
       const spent = given - Math.max(0, budget.left);
@@ -3177,19 +3162,21 @@ function deepLane(jobs, budgetNodes, laneCap) {
 // for c = N*M*cube a solution S maps back to S*N*M; for c = M*cube*N it
 // maps back to N*S*M. Both cost two moves before boundary simplification.
 // The cheaper target-16 tier uses the former; the latter also catches
-// inexpensive one-move shaves. Keep the original target-17 lane untouched.
+// inexpensive one-move shaves. Neither spends the target-17 lane's pool.
 //
 // Serve one lane per cube per round, worst incumbent first, index breaking
 // ties. In particular, a failed target-16 hunt must not consume every node
 // before another cube gets a turn. No per-cube fallback exhausts the pool.
 function preTurnLottery(jobs, budgetNodes, laneCap, improvement, split) {
+  if (!budgetNodes) return 0;
   let pool = budgetNodes;
+  const withTurn = (base, n) => split ? mul(base, MOVES[n]) : mul(MOVES[n], base);
   const ordered = jobs
     .map((job, index) => ({ job, index }))
     .filter(({ job }) => job.state && job.state.best !== null && !job.state.done && job.state.len >= 18)
     .sort((a, b) => b.job.state.len - a.job.state.len || a.index - b.index);
-  // Quarter turns keep the two-left-turn sweep compact (384 lanes).
-  // The two-ended sweep also samples half turns (864 lanes).
+  // Quarter turns keep the two-left-turn sweep compact. The two-ended
+  // sweep also samples half turns.
   const prefixes = split ? [3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 16, 17] :
     [3, 5, 6, 8, 12, 14, 15, 17];
   const work = ordered.map(({ job }) => {
@@ -3199,8 +3186,13 @@ function preTurnLottery(jobs, budgetNodes, laneCap, improvement, split) {
       for (const m of prefixes) {
         const base = mul(MOVES[m], st.variants[vi].c);
         for (const n of prefixes) {
-          const c = split ? mul(base, MOVES[n]) : mul(MOVES[n], base);
-          lanes.push({ vi, m, n, c, h: phase1Bound(c) });
+          // On one side, same-face turns collapse and opposite faces
+          // commute. Don't spend two full lane caps on an identical root.
+          if (!split && (moveFace(m) === moveFace(n) ||
+              (moveFace(m) % 3 === moveFace(n) % 3 && m > n))) continue;
+          // Rank the roots, not thousands of live cubie-array copies.
+          // Rematerialize only the prefix actually selected for search.
+          lanes.push({ vi, m, n, h: phase1Bound(withTurn(base, n)) });
         }
       }
     }
@@ -3217,7 +3209,8 @@ function preTurnLottery(jobs, budgetNodes, laneCap, improvement, split) {
       const { job, target } = w, st = job.state;
       const lane = w.lanes[k], v = st.variants[lane.vi];
       const given = Math.min(pool, laneCap), budget = { left: given };
-      const r = tryTotal(lane.c, target - 2, budget, lane.h);
+      const root = withTurn(mul(MOVES[lane.m], v.c), lane.n);
+      const r = tryTotal(root, target - 2, budget, lane.h);
       const spent = given - Math.max(0, budget.left);
       pool -= spent;
       if (typeof r === 'object') {
@@ -3243,9 +3236,8 @@ function preTurnLottery(jobs, budgetNodes, laneCap, improvement, split) {
 // Round 3: partial searches of the six class representatives do not exhaust
 // their sibling rotations' move orders. Append a bounded sweep of all 48
 // rotation/inverse views at incumbent - 1, including 17-move incumbents that
-// the pre-turn lotteries leave alone. Keep every earlier phase intact.
-// Order views by strongest phase-1 bound first (view index breaks ties),
-// complementing the pre-turn lotteries' lowest-bound-first searches.
+// the pre-turn lotteries leave alone. Favor productive or fresh views,
+// using the strongest phase-1 bound first within each tier.
 // One shared pool bounds the no-find case; each cube receives one view per
 // round, worst incumbent first with input index breaking ties. A find serves
 // that cube for this sweep, so it cannot monopolize the remaining pool.
@@ -3259,7 +3251,11 @@ function viewSweep(jobs, budgetNodes, cap) {
     .map(({ job }) => ({
       job, target: job.state.len - 1, found: false,
       lanes: job.state.allViews.map((v, vi) => ({ v, vi }))
-        .sort((a, b) => b.v.p1 - a.v.p1 || a.vi - b.vi),
+        // Revisit a productive lane at the tighter target, then prefer
+        // fresh sibling move orders to the six already-searched roots.
+        .sort((a, b) => Number(b.vi === job.state.lastLane) - Number(a.vi === job.state.lastLane) ||
+          Number(a.vi < job.state.variants.length) - Number(b.vi < job.state.variants.length) ||
+          b.v.p1 - a.v.p1 || a.vi - b.vi),
     }));
   for (let k = 0; k < 48 && pool > 0; k++) {
     for (const w of work) {
@@ -3292,12 +3288,11 @@ function viewSweep(jobs, budgetNodes, cap) {
 // Main: read every instance, solve, write every answer.
 // ---------------------------------------------------------------------------
 
-let DEEPLANE_MIN_TARGET = 17;
-let FIRST_BUDGET = 4_000_000;   // nodes per cube for the first solution
-let IMPROVE_POOL = 750_000_000; // nodes shared by all improvement attempts
-let ATTEMPT_MIN = 4_000_000;
-let BREADTH_POOL = 750_000_000; // breadth rounds budget (JS node units)
-let DEEP_POOL = 150_000_000;    // extra nodes reserved for the deep phase
+const DEEPLANE_MIN_TARGET = envBudget('RUBIK_B_DEEPLANE_MIN_TARGET', 17);
+const FIRST_BUDGET = envBudget('RUBIK_B_FIRST', 180_000); // per lane, at most 5 lanes' spend per cube incl. fallback
+const ATTEMPT_MIN = envBudget('RUBIK_B_ATTEMPT', 95_000);
+const BREADTH_POOL = envBudget('RUBIK_B_BREADTH', 13_000_000);
+const DEEP_POOL = envBudget('RUBIK_B_DEEP', 7_500_000);
 
 // Breadth improvement (v2's scheme): always attack the currently longest
 // solution, one attempt of at most max(ATTEMPT_MIN, pool/64) nodes, views
@@ -3308,7 +3303,7 @@ let DEEP_POOL = 150_000_000;    // extra nodes reserved for the deep phase
 // through ~84M more without one find — those nodes are worth more in the
 // deep phase, so the breadth phase hands them over instead of burning
 // them. The limit sits far above any dry spell that preceded a find.
-let DRY_LIMIT = 145_000_000; // JS node units
+const DRY_LIMIT = envBudget('RUBIK_B_DRY', 4_200_000);
 
 function breadthImprove(jobs, budgetNodes) {
   let pool = budgetNodes;
@@ -3378,11 +3373,13 @@ function preMoveSweep(jobs, pool, cap) {
 }
 
 function envBudget(name, dflt) {
-  const v = Number(process.env[name]);
-  return Number.isFinite(v) && v > 0 ? Math.floor(v) : dflt;
+  const v = Math.floor(Number(process.env[name]));
+  return Number.isSafeInteger(v) && v > 0 ? v : dflt;
 }
 
 function main() {
+  try { searchMemory = new WebAssembly.Memory({ initial: Y.PAGES, maximum: Y.PAGES }); }
+  catch { /* JS-only fallback builds ordinary typed arrays */ }
   buildTables();
   buildFinishMap();
   if (process.env.RUBIK_VERIFY === '1') {
@@ -3419,27 +3416,11 @@ function main() {
       console.error(`wasm finget spot-check: ${checked} states agree`);
     }
   }
-  // The JS copy of the finish map has done its work (built, gated,
-  // copied into WASM memory): drop it so the search phase's peak
-  // stays low. The JS fallback search never used it (it is the
-  // counted build's, unchanged).
-  finKeyLo = null; finLen = null;
-  if (wasmEngine !== null) {
-    // Budgets denominated in expanded nodes (see the WASM section
-    // header). The counted build's set, with the lazy table birth
-    // (~11 s saved) available to larger pools via the env knobs; the
-    // shipped defaults are the configuration chosen in
-    // rubik-work12/config-log.md.
-    FIRST_BUDGET = envBudget('RUBIK_B_FIRST', 800_000);
-    IMPROVE_POOL = 22_000_000;
-    ATTEMPT_MIN = envBudget('RUBIK_B_ATTEMPT', 150_000);
-    BREADTH_POOL = envBudget('RUBIK_B_BREADTH', 22_000_000);
-    DEEP_POOL = envBudget('RUBIK_B_DEEP', 18_000_000);
-    DEEP_CAP1 = envBudget('RUBIK_B_CAP1', 4_000_000);
-    DEEP_CAP2 = envBudget('RUBIK_B_CAP2', 13_000_000);
-    DRY_LIMIT = envBudget('RUBIK_B_DRY', 6_000_000);
-    DEEPLANE_MIN_TARGET = envBudget('RUBIK_B_DEEPLANE_MIN_TARGET', 17);
-  }
+  finKeyLo = null; finLen = null; // search uses the module's views
+  // First solutions come first; unusually expensive initial solves are
+  // paid for by reducing discretionary work, not by extending the wall.
+  const setCap = envBudget('RUBIK_B_TOTAL', wasmEngine ? 50_000_000 : 12_000_000);
+  const grant = nodes => Math.min(nodes, Math.max(0, setCap - CHARGED_NODES));
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   const ids = readdirSync(I).sort();
@@ -3453,9 +3434,10 @@ function main() {
   }
   // First solutions for everyone before any shaving: a set that answers all
   // ten beats a set with nine brilliant answers and one blank.
+  const firstCap = Math.min(FIRST_BUDGET, Math.floor(setCap / (5 * Math.max(1, jobs.length))));
   for (const job of jobs) {
     if (job.cube === null) { job.state = { best: [], len: 0, lb: 0, done: true }; continue; }
-    const st = solveCube(job.cube, FIRST_BUDGET);
+    const st = solveCube(job.cube, firstCap);
     job.state = st === null ? { best: null, len: Infinity, lb: 0, done: true } : st;
   }
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] first=${PHASE_NODES.first || 0}`);
@@ -3468,11 +3450,11 @@ function main() {
   const stage = (name) => { if (DEBUG_DEEP) console.error(`[stage] ${name} ${jobs.map((j) => j.state ? j.state.len : 'x').join(',')}`); };
   stage('first');
   let phaseBefore = CHARGED_NODES;
-  let pool = breadthImprove(jobs, BREADTH_POOL);
+  let pool = breadthImprove(jobs, grant(BREADTH_POOL));
   if (DEBUG_DEEP) console.error(`[phase-nodes] breadth=${CHARGED_NODES - phaseBefore}`);
   stage('breadth');
   phaseBefore = CHARGED_NODES;
-  pool = deepSweep(jobs, DEEP_POOL + pool, 19, DEEP_CAP1);
+  pool = deepSweep(jobs, grant(DEEP_POOL + pool), 19, DEEP_CAP1);
   if (DEBUG_DEEP) console.error(`[phase-nodes] deep19a=${CHARGED_NODES - phaseBefore}`);
   stage('deep19a');
   phaseBefore = CHARGED_NODES;
@@ -3491,52 +3473,39 @@ function main() {
   breadthImprove(jobs, pool);
   if (DEBUG_DEEP) console.error(`[phase-nodes] breadth2=${CHARGED_NODES - phaseBefore}`);
   stage('breadth2');
-  // v6 polish: strictly-appended, monotone rounds on any leftover and
-  // a reserved pool. Sized for wall margin: ~15M WASM nodes ≈ 6 s on
-  // the court box, leaving the set total (~28 s) at less than half of
-  // the 60 s hard limit even on a 2x slower grader.
+  // Small extra breadth round before spending the focused reserve.
   phaseBefore = CHARGED_NODES;
-  polishRounds(jobs, envBudget('RUBIK_B_POLISH', 1_000_000), envBudget('RUBIK_B_POLISH_CAP', 3_000_000));
+  polishRounds(jobs, grant(envBudget('RUBIK_B_POLISH', 400_000)), envBudget('RUBIK_B_POLISH_CAP', 125_000));
   if (DEBUG_DEEP) console.error(`[phase-nodes] polish=${CHARGED_NODES - phaseBefore}`);
   stage('polish');
-  // v7: deep class focus (see the function). Sized so the whole set stays
-  // around 45 s of searching on the court box (< 60 s even at ~1.3x slower),
-  // with the peak memory unchanged (no new tables).
   phaseBefore = CHARGED_NODES;
-  classFocus(jobs, envBudget('RUBIK_B_FOCUS', 39_000_000), envBudget('RUBIK_B_FOCUS_CAP', 14_000_000));
+  classFocus(jobs, grant(envBudget('RUBIK_B_FOCUS', 16_000_000)), envBudget('RUBIK_B_FOCUS_CAP', 5_000_000));
   if (DEBUG_DEEP) console.error(`[phase-nodes] focus=${CHARGED_NODES - phaseBefore}`);
   stage('focus');
-  // v8: a compact, strictly appended sweep of the sibling rotation lanes.
-  // 6M WASM nodes is enough to reach the cheap lane finds without pushing
-  // the set much beyond the champion's ~45 s wall.
   phaseBefore = CHARGED_NODES;
-  laneSweep(jobs, envBudget('RUBIK_B_LANES', 5_000_000), envBudget('RUBIK_B_LANE_CAP', 500_000));
+  laneSweep(jobs, grant(envBudget('RUBIK_B_LANES', 2_000_000)), envBudget('RUBIK_B_LANE_CAP', 195_000));
   if (DEBUG_DEEP) console.error(`[phase-nodes] lanes=${CHARGED_NODES - phaseBefore}`);
   stage('lanes');
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] existing=${PHASE_NODES.existing || 0}`);
   NODE_PHASE = 'deeplane';
-  deepLane(jobs, envBudget('RUBIK_B_DEEPLANE', 24_000_000), envBudget('RUBIK_B_DEEPLANE_CAP', 500_000));
+  deepLane(jobs, grant(envBudget('RUBIK_B_DEEPLANE', 2_600_000)), envBudget('RUBIK_B_DEEPLANE_CAP', 185_000));
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] deeplane=${PHASE_NODES.deeplane || 0}`);
-  // One additional shared pool, NOT a per-cube allowance. Reserve up to
-  // half for target 16, then a small two-ended lottery, then spend the
-  // remainder on one-move shaves with two left pre-turns. Earlier answers
-  // are preserved, and every replacement is independently verified.
-  let preTurnPool = envBudget('RUBIK_B_PRETURN', 24_000_000);
+  // One pre-turn pool shared across all three lotteries. A later tier
+  // receives any unspent nodes; none receives a per-cube allowance.
+  let preTurnPool = grant(envBudget('RUBIK_B_PRETURN', 3_800_000));
   NODE_PHASE = 'target16';
-  const target16Given = Math.min(preTurnPool, envBudget('RUBIK_B_TARGET16', 12_000_000));
-  preTurnPool -= target16Given - preTurnLottery(jobs, target16Given, 50_000, 2, false);
+  const target16Given = Math.min(preTurnPool, envBudget('RUBIK_B_TARGET16', 2_100_000));
+  preTurnPool -= target16Given - preTurnLottery(jobs, target16Given, 16_000, 2, false);
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] target16=${PHASE_NODES.target16 || 0}`);
   NODE_PHASE = 'twoended';
-  const splitGiven = Math.min(preTurnPool, envBudget('RUBIK_B_TWOENDED', 3_000_000));
-  preTurnPool -= splitGiven - preTurnLottery(jobs, splitGiven, 50_000, 1, true);
+  const splitGiven = Math.min(preTurnPool, envBudget('RUBIK_B_TWOENDED', 600_000));
+  preTurnPool -= splitGiven - preTurnLottery(jobs, splitGiven, 18_000, 1, true);
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] twoended=${PHASE_NODES.twoended || 0}`);
   NODE_PHASE = 'preturn';
-  preTurnLottery(jobs, preTurnPool, 50_000, 1, false);
+  preTurnLottery(jobs, preTurnPool, 8_000, 1, false);
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] preturn=${PHASE_NODES.preturn || 0}`);
-  // Strictly appended: the 48M allowance is shared by the whole set, not
-  // multiplied by its cube count. No new tables or earlier-phase trims.
   NODE_PHASE = 'views';
-  viewSweep(jobs, envBudget('RUBIK_B_VIEWS', 48_000_000), envBudget('RUBIK_B_VIEW_CAP', 2_000_000));
+  viewSweep(jobs, grant(envBudget('RUBIK_B_VIEWS', 4_000_000)), envBudget('RUBIK_B_VIEW_CAP', 550_000));
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] views=${PHASE_NODES.views || 0}`);
   stage('views');
   if (DEBUG_DEEP) for (const job of jobs) console.error(`[deep-total] ${job.id} len=${job.state ? job.state.len : 'null'} deepSpent=${(job.state && job.state.deepSpent) || 0}`);
