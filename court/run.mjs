@@ -14,7 +14,7 @@
 //
 // Bars (the current champion build's measured scores — no set
 // may finish below them):
-//   practice >= 835,615, h1 >= 805,339, h2 >= 821,046
+//   practice >= 835,615, h1 >= 817,762, h2 >= 821,046
 // Exit code is 0 only when every bar is met. The stretch goal
 // on practice is 843,270 — the best known vector
 // (16,17,16,15,17,16,16,17,17,17), one shave away (i009).
@@ -33,7 +33,7 @@ import { pointsFor, setScore } from './score.mjs';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const candidate = resolve(process.argv[2] ?? join(HERE, '..', 'main.ts'));
 const SETS = ['practice', 'h1', 'h2'];
-const BAR = { practice: 835615, h1: 805339, h2: 821046 };
+const BAR = { practice: 835615, h1: 817762, h2: 821046 };
 const TIMEOUT_MS = 240000;
 
 function runOnce(setName) {

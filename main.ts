@@ -1515,6 +1515,14 @@ function verifyFinishMap() {
 // ---------------------------------------------------------------------------
 
 let wasmEngine = null;
+let CHARGED_NODES = 0;
+let NODE_PHASE = 'first';
+const PHASE_NODES = {};
+function addCharge(n) {
+  if (!(n > 0)) return;
+  CHARGED_NODES += n;
+  PHASE_NODES[NODE_PHASE] = (PHASE_NODES[NODE_PHASE] || 0) + n;
+}
 
 function createWasmEngine(T) {
 // Hand-written WASM generator for the rubik two-phase search core.
@@ -2182,7 +2190,8 @@ function fnP2From() {
       L(ell), L(limit), 'i32.gt_s',
       IF, C(0), 'return', END,
     END,
-    G(GB_PAIR), IF, L(limit), C(FIN_DEPTH), 'i32.lt_s', IF, C(0), 'return', END, END,
+    L(ell), C(0), 'i32.lt_s', L(limit), C(FIN_DEPTH), 'i32.lt_s', 'i32.and',
+    IF, C(0), 'return', END,
     ...p2Bound(cp, ep, sp, h, tmp),
     L(h), 'i32.eqz',
     IF, C(0), GS(GB_P2LEN), C(1), 'return', END,
@@ -2782,10 +2791,16 @@ function initWasm() {
 
 // Search dispatch: WASM when available, the JS implementation otherwise.
 function solveFirst(cube, budget) {
-  return wasmEngine !== null ? wasmEngine.solveFirst(cube, budget) : solveFirstJS(cube, budget);
+  const before = budget.left;
+  const result = wasmEngine !== null ? wasmEngine.solveFirst(cube, budget) : solveFirstJS(cube, budget);
+  addCharge(before - Math.max(0, budget.left));
+  return result;
 }
 function tryTotal(cube, limit, budget, start = 0) {
-  return wasmEngine !== null ? wasmEngine.tryTotal(cube, limit, budget, start) : tryTotalJS(cube, limit, budget, start);
+  const before = budget.left;
+  const result = wasmEngine !== null ? wasmEngine.tryTotal(cube, limit, budget, start) : tryTotalJS(cube, limit, budget, start);
+  addCharge(before - Math.max(0, budget.left));
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -3065,10 +3080,42 @@ function laneSweep(jobs, budgetNodes, cap) {
   return pool;
 }
 
+function deepLane(jobs, budgetNodes, cap) {
+  let pool = budgetNodes;
+  const ordered = jobs
+    .map((job, index) => ({ job, index }))
+    .filter(({ job }) => job.state && job.state.best !== null)
+    .sort((a, b) => b.job.state.len - a.job.state.len || a.index - b.index);
+  for (const { job } of ordered) {
+    if (pool <= 0) break;
+    const st = job.state;
+    const target = st.len - 2;
+    if (target < DEEPLANE_MIN_TARGET) break;
+    const v = st.variants[3];
+    const given = Math.min(cap, pool);
+    const budget = { left: given };
+    const r = tryTotal(v.c, target, budget, v.p1 || 0);
+    const spent = given - Math.max(0, budget.left);
+    pool -= spent;
+    if (typeof r === 'object') {
+      const cand = merged(mapSolution(v, r.moves));
+      if (cand.length < st.len && isSolved(applyMoves(job.cube, cand))) {
+        st.best = cand;
+        st.len = cand.length;
+        st.proven.clear();
+        if (st.len <= st.lb) st.done = true;
+      }
+    }
+    if (DEBUG_DEEP) console.error(`[deep-lane] ${job.id} target=${target} vi=3 spent=${spent} pool=${pool} result=${typeof r === 'object' ? 'found' : r}`);
+  }
+  return pool;
+}
+
 // ---------------------------------------------------------------------------
 // Main: read every instance, solve, write every answer.
 // ---------------------------------------------------------------------------
 
+let DEEPLANE_MIN_TARGET = 17;
 let FIRST_BUDGET = 4_000_000;   // nodes per cube for the first solution
 let IMPROVE_POOL = 750_000_000; // nodes shared by all improvement attempts
 let ATTEMPT_MIN = 4_000_000;
@@ -3214,6 +3261,7 @@ function main() {
     DEEP_CAP1 = envBudget('RUBIK_B_CAP1', 4_000_000);
     DEEP_CAP2 = envBudget('RUBIK_B_CAP2', 13_000_000);
     DRY_LIMIT = envBudget('RUBIK_B_DRY', 6_000_000);
+    DEEPLANE_MIN_TARGET = envBudget('RUBIK_B_DEEPLANE_MIN_TARGET', 17);
   }
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -3233,31 +3281,67 @@ function main() {
     const st = solveCube(job.cube, FIRST_BUDGET);
     job.state = st === null ? { best: null, len: Infinity, lb: 0, done: true } : st;
   }
+  if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] first=${PHASE_NODES.first || 0}`);
+  NODE_PHASE = 'existing';
   // Improvement in three acts: breadth rounds (v2's rotating small caps),
   // then deep sweeps for the cubes still holding the longest incumbents —
   // a small-cap sweep and a large-cap sweep at 19+, then the same pair at
   // 18+ — then any leftover returns to breadth rounds. One shared node
   // economy: each phase hands its unspent nodes to the next.
+  const stage = (name) => { if (DEBUG_DEEP) console.error(`[stage] ${name} ${jobs.map((j) => j.state ? j.state.len : 'x').join(',')}`); };
+  stage('first');
+  let phaseBefore = CHARGED_NODES;
   let pool = breadthImprove(jobs, BREADTH_POOL);
+  if (DEBUG_DEEP) console.error(`[phase-nodes] breadth=${CHARGED_NODES - phaseBefore}`);
+  stage('breadth');
+  phaseBefore = CHARGED_NODES;
   pool = deepSweep(jobs, DEEP_POOL + pool, 19, DEEP_CAP1);
+  if (DEBUG_DEEP) console.error(`[phase-nodes] deep19a=${CHARGED_NODES - phaseBefore}`);
+  stage('deep19a');
+  phaseBefore = CHARGED_NODES;
   pool = deepSweep(jobs, pool, 19, DEEP_CAP2);
+  if (DEBUG_DEEP) console.error(`[phase-nodes] deep19b=${CHARGED_NODES - phaseBefore}`);
+  stage('deep19b');
+  phaseBefore = CHARGED_NODES;
   pool = deepSweep(jobs, pool, 18, DEEP_CAP1);
+  if (DEBUG_DEEP) console.error(`[phase-nodes] deep18a=${CHARGED_NODES - phaseBefore}`);
+  stage('deep18a');
+  phaseBefore = CHARGED_NODES;
   pool = deepSweep(jobs, pool, 18, DEEP_CAP2);
+  if (DEBUG_DEEP) console.error(`[phase-nodes] deep18b=${CHARGED_NODES - phaseBefore}`);
+  stage('deep18b');
+  phaseBefore = CHARGED_NODES;
   breadthImprove(jobs, pool);
+  if (DEBUG_DEEP) console.error(`[phase-nodes] breadth2=${CHARGED_NODES - phaseBefore}`);
+  stage('breadth2');
   // v6 polish: strictly-appended, monotone rounds on any leftover and
   // a reserved pool. Sized for wall margin: ~15M WASM nodes ≈ 6 s on
   // the court box, leaving the set total (~28 s) at less than half of
   // the 60 s hard limit even on a 2x slower grader.
-  polishRounds(jobs, envBudget('RUBIK_B_POLISH', 8_000_000), envBudget('RUBIK_B_POLISH_CAP', 3_000_000));
+  phaseBefore = CHARGED_NODES;
+  polishRounds(jobs, envBudget('RUBIK_B_POLISH', 1_000_000), envBudget('RUBIK_B_POLISH_CAP', 3_000_000));
+  if (DEBUG_DEEP) console.error(`[phase-nodes] polish=${CHARGED_NODES - phaseBefore}`);
+  stage('polish');
   // v7: deep class focus (see the function). Sized so the whole set stays
   // around 45 s of searching on the court box (< 60 s even at ~1.3x slower),
   // with the peak memory unchanged (no new tables).
-  classFocus(jobs, envBudget('RUBIK_B_FOCUS', 40_000_000), envBudget('RUBIK_B_FOCUS_CAP', 14_000_000));
+  phaseBefore = CHARGED_NODES;
+  classFocus(jobs, envBudget('RUBIK_B_FOCUS', 39_000_000), envBudget('RUBIK_B_FOCUS_CAP', 14_000_000));
+  if (DEBUG_DEEP) console.error(`[phase-nodes] focus=${CHARGED_NODES - phaseBefore}`);
+  stage('focus');
   // v8: a compact, strictly appended sweep of the sibling rotation lanes.
   // 6M WASM nodes is enough to reach the cheap lane finds without pushing
   // the set much beyond the champion's ~45 s wall.
-  laneSweep(jobs, envBudget('RUBIK_B_LANES', 6_000_000), envBudget('RUBIK_B_LANE_CAP', 500_000));
+  phaseBefore = CHARGED_NODES;
+  laneSweep(jobs, envBudget('RUBIK_B_LANES', 5_000_000), envBudget('RUBIK_B_LANE_CAP', 500_000));
+  if (DEBUG_DEEP) console.error(`[phase-nodes] lanes=${CHARGED_NODES - phaseBefore}`);
+  stage('lanes');
+  if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] existing=${PHASE_NODES.existing || 0}`);
+  NODE_PHASE = 'deeplane';
+  deepLane(jobs, envBudget('RUBIK_B_DEEPLANE', 45_000_000), envBudget('RUBIK_B_DEEPLANE_CAP', 45_000_000));
+  if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] deeplane=${PHASE_NODES.deeplane || 0}`);
   if (DEBUG_DEEP) for (const job of jobs) console.error(`[deep-total] ${job.id} len=${job.state ? job.state.len : 'null'} deepSpent=${(job.state && job.state.deepSpent) || 0}`);
+  if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] total=${CHARGED_NODES}`);
   const NAMES = ['', '2', "'"];
   for (const job of jobs) {
     mkdirSync(join(O, job.id), { recursive: true });
