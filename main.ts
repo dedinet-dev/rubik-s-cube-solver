@@ -3080,33 +3080,94 @@ function laneSweep(jobs, budgetNodes, cap) {
   return pool;
 }
 
-function deepLane(jobs, budgetNodes, cap) {
+// The deep lane searches for a two-move improvement (incumbent - 2), not
+// merely another one-move shave.  A fixed, very deep search can find such a
+// solution, but it may also spend almost the whole shared pool proving that
+// no improvement exists.  Instead, give each promising short prefix its own
+// bounded search.  The prefix is part of the answer, so the remaining search
+// is limited to target - 1 moves.
+//
+// The six axis/inverse views and the eight prefixes form 48 independent but
+// related trees.  Their exact phase-1 lower bounds rank the trees without
+// assuming anything about a particular cube: a lower phase-1 bound leaves
+// more of the total length for the finish and tends to expose the split
+// earlier.  A 500k cap exposes the measured split in under 400k nodes while
+// keeping a failed 48-lane sweep bounded at 24M nodes (rather than 45M).
+function deepLane(jobs, budgetNodes, laneCap) {
   let pool = budgetNodes;
   const ordered = jobs
     .map((job, index) => ({ job, index }))
     .filter(({ job }) => job.state && job.state.best !== null)
     .sort((a, b) => b.job.state.len - a.job.state.len || a.index - b.index);
+  // A compact mix of turns and half turns on the four side faces.  Together
+  // with the six views this covers the useful short prefixes while avoiding
+  // searches that differ only by an immediately cancelled move.
+  const prefixes = [3, 5, 6, 8, 12, 14, 15, 17];
   for (const { job } of ordered) {
     if (pool <= 0) break;
     const st = job.state;
     const target = st.len - 2;
     if (target < DEEPLANE_MIN_TARGET) break;
-    const v = st.variants[3];
-    const given = Math.min(cap, pool);
-    const budget = { left: given };
-    const r = tryTotal(v.c, target, budget, v.p1 || 0);
-    const spent = given - Math.max(0, budget.left);
-    pool -= spent;
-    if (typeof r === 'object') {
-      const cand = merged(mapSolution(v, r.moves));
-      if (cand.length < st.len && isSolved(applyMoves(job.cube, cand))) {
-        st.best = cand;
-        st.len = cand.length;
-        st.proven.clear();
-        if (st.len <= st.lb) st.done = true;
+
+    const lanes = [];
+    for (let vi = 0; vi < st.variants.length; vi++) {
+      for (const m of prefixes) {
+        const c = mul(MOVES[m], st.variants[vi].c);
+        lanes.push({ vi, m, c, h: phase1Bound(c) });
       }
     }
-    if (DEBUG_DEEP) console.error(`[deep-lane] ${job.id} target=${target} vi=3 spent=${spent} pool=${pool} result=${typeof r === 'object' ? 'found' : r}`);
+    lanes.sort((a, b) => a.h - b.h || b.vi - a.vi || a.m - b.m);
+
+    let foundLane = false;
+    for (const lane of lanes) {
+      if (pool <= 0) break;
+      const v = st.variants[lane.vi];
+      const given = Math.min(laneCap, pool);
+      const budget = { left: given };
+      const r = tryTotal(lane.c, target - 1, budget, lane.h);
+      const spent = given - Math.max(0, budget.left);
+      pool -= spent;
+      if (typeof r === 'object') {
+        const cand = merged(mapSolution(v, r.moves.concat(lane.m)));
+        // The prefix counts as one move, so only a result of at most target
+        // is the promised two-move improvement.
+        if (cand.length <= target && cand.length < st.len &&
+            isSolved(applyMoves(job.cube, cand))) {
+          st.best = cand;
+          st.len = cand.length;
+          st.proven.clear();
+          if (st.len <= st.lb) st.done = true;
+          foundLane = true;
+          if (DEBUG_DEEP) console.error(`[deep-lane] ${job.id} target=${target} vi=${lane.vi} prefix=${lane.m} h=${lane.h} spent=${spent} pool=${pool} result=found`);
+          break;
+        }
+      }
+      if (DEBUG_DEEP) console.error(`[deep-lane] ${job.id} target=${target} vi=${lane.vi} prefix=${lane.m} h=${lane.h} spent=${spent} pool=${pool} result=${typeof r === 'object' ? 'found' : r}`);
+    }
+
+    // If the prefix lottery completed without consuming the whole pool, use
+    // the remainder for the original single-view deep search.  This is a
+    // robustness fallback for prefixes outside the compact set; the shared
+    // pool still bounds the entire lane.
+    if (!foundLane && pool > 0 && st.len - 2 >= DEEPLANE_MIN_TARGET) {
+      const v = st.variants[3];
+      const given = pool;
+      const budget = { left: given };
+      const r = tryTotal(v.c, st.len - 2, budget, v.p1 || 0);
+      const spent = given - Math.max(0, budget.left);
+      pool -= spent;
+      if (typeof r === 'object') {
+        const cand = merged(mapSolution(v, r.moves));
+        if (cand.length <= st.len - 2 && cand.length < st.len &&
+            isSolved(applyMoves(job.cube, cand))) {
+          st.best = cand;
+          st.len = cand.length;
+          st.proven.clear();
+          if (st.len <= st.lb) st.done = true;
+        }
+      }
+      if (DEBUG_DEEP) console.error(`[deep-lane] ${job.id} fallback target=${st.len - 2} vi=3 spent=${spent} pool=${pool} result=${typeof r === 'object' ? 'found' : r}`);
+    }
   }
   return pool;
 }
@@ -3338,7 +3399,7 @@ function main() {
   stage('lanes');
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] existing=${PHASE_NODES.existing || 0}`);
   NODE_PHASE = 'deeplane';
-  deepLane(jobs, envBudget('RUBIK_B_DEEPLANE', 45_000_000), envBudget('RUBIK_B_DEEPLANE_CAP', 45_000_000));
+  deepLane(jobs, envBudget('RUBIK_B_DEEPLANE', 24_000_000), envBudget('RUBIK_B_DEEPLANE_CAP', 500_000));
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] deeplane=${PHASE_NODES.deeplane || 0}`);
   if (DEBUG_DEEP) for (const job of jobs) console.error(`[deep-total] ${job.id} len=${job.state ? job.state.len : 'null'} deepSpent=${(job.state && job.state.deepSpent) || 0}`);
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] total=${CHARGED_NODES}`);
