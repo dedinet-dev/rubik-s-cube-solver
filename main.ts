@@ -3172,6 +3172,74 @@ function deepLane(jobs, budgetNodes, laneCap) {
   return pool;
 }
 
+// Round 2: lowering the original deep-lane guard to 16 burned its whole
+// 24M pool without a find. Two pre-turns expose different subgroup splits:
+// for c = N*M*cube a solution S maps back to S*N*M; for c = M*cube*N it
+// maps back to N*S*M. Both cost two moves before boundary simplification.
+// The cheaper target-16 tier uses the former; the latter also catches
+// inexpensive one-move shaves. Keep the original target-17 lane untouched.
+//
+// Serve one lane per cube per round, worst incumbent first, index breaking
+// ties. In particular, a failed target-16 hunt must not consume every node
+// before another cube gets a turn. No per-cube fallback exhausts the pool.
+function preTurnLottery(jobs, budgetNodes, laneCap, improvement, split) {
+  let pool = budgetNodes;
+  const ordered = jobs
+    .map((job, index) => ({ job, index }))
+    .filter(({ job }) => job.state && job.state.best !== null && !job.state.done && job.state.len >= 18)
+    .sort((a, b) => b.job.state.len - a.job.state.len || a.index - b.index);
+  // Quarter turns keep the two-left-turn sweep compact (384 lanes).
+  // The two-ended sweep also samples half turns (864 lanes).
+  const prefixes = split ? [3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 16, 17] :
+    [3, 5, 6, 8, 12, 14, 15, 17];
+  const work = ordered.map(({ job }) => {
+    const st = job.state, target = st.len - improvement;
+    const lanes = [];
+    if (target >= 16) for (let vi = 0; vi < st.variants.length; vi++) {
+      for (const m of prefixes) {
+        const base = mul(MOVES[m], st.variants[vi].c);
+        for (const n of prefixes) {
+          const c = split ? mul(base, MOVES[n]) : mul(MOVES[n], base);
+          lanes.push({ vi, m, n, c, h: phase1Bound(c) });
+        }
+      }
+    }
+    // Stable generation order breaks the final tie (the second pre-turn).
+    lanes.sort((a, b) => a.h - b.h || b.vi - a.vi || a.m - b.m || a.n - b.n);
+    return { job, target, lanes, found: false };
+  });
+  for (let k = 0; pool > 0; k++) {
+    let any = false;
+    for (const w of work) {
+      if (pool <= 0) break;
+      if (w.found || k >= w.lanes.length) continue;
+      any = true;
+      const { job, target } = w, st = job.state;
+      const lane = w.lanes[k], v = st.variants[lane.vi];
+      const given = Math.min(pool, laneCap), budget = { left: given };
+      const r = tryTotal(lane.c, target - 2, budget, lane.h);
+      const spent = given - Math.max(0, budget.left);
+      pool -= spent;
+      if (typeof r === 'object') {
+        const moves = split ? [lane.n].concat(r.moves, lane.m) : r.moves.concat(lane.n, lane.m);
+        const cand = merged(mapSolution(v, moves));
+        if (cand.length <= target && cand.length < st.len && isSolved(applyMoves(job.cube, cand))) {
+          st.best = cand;
+          st.len = cand.length;
+          st.proven.clear();
+          if (st.len <= st.lb) st.done = true;
+          w.found = true;
+        }
+      }
+      // A proof here applies only to this transformed cube and target;
+      // never retire an original view on the strength of a pre-turn lane.
+      if (DEBUG_DEEP) console.error(`[pre-turn] ${job.id} target=${target} split=${split} vi=${lane.vi} prefix=${lane.m},${lane.n} h=${lane.h} spent=${spent} pool=${pool} result=${w.found ? 'found' : r}`);
+    }
+    if (!any) break;
+  }
+  return pool;
+}
+
 // ---------------------------------------------------------------------------
 // Main: read every instance, solve, write every answer.
 // ---------------------------------------------------------------------------
@@ -3401,6 +3469,22 @@ function main() {
   NODE_PHASE = 'deeplane';
   deepLane(jobs, envBudget('RUBIK_B_DEEPLANE', 24_000_000), envBudget('RUBIK_B_DEEPLANE_CAP', 500_000));
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] deeplane=${PHASE_NODES.deeplane || 0}`);
+  // One additional shared pool, NOT a per-cube allowance. Reserve up to
+  // half for target 16, then a small two-ended lottery, then spend the
+  // remainder on one-move shaves with two left pre-turns. Earlier answers
+  // are preserved, and every replacement is independently verified.
+  let preTurnPool = envBudget('RUBIK_B_PRETURN', 24_000_000);
+  NODE_PHASE = 'target16';
+  const target16Given = Math.min(preTurnPool, envBudget('RUBIK_B_TARGET16', 12_000_000));
+  preTurnPool -= target16Given - preTurnLottery(jobs, target16Given, 50_000, 2, false);
+  if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] target16=${PHASE_NODES.target16 || 0}`);
+  NODE_PHASE = 'twoended';
+  const splitGiven = Math.min(preTurnPool, envBudget('RUBIK_B_TWOENDED', 3_000_000));
+  preTurnPool -= splitGiven - preTurnLottery(jobs, splitGiven, 50_000, 1, true);
+  if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] twoended=${PHASE_NODES.twoended || 0}`);
+  NODE_PHASE = 'preturn';
+  preTurnLottery(jobs, preTurnPool, 50_000, 1, false);
+  if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] preturn=${PHASE_NODES.preturn || 0}`);
   if (DEBUG_DEEP) for (const job of jobs) console.error(`[deep-total] ${job.id} len=${job.state ? job.state.len : 'null'} deepSpent=${(job.state && job.state.deepSpent) || 0}`);
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] total=${CHARGED_NODES}`);
   const NAMES = ['', '2', "'"];
