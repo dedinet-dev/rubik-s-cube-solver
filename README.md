@@ -32,7 +32,41 @@ A two-phase Rubik's Cube solver in a single TypeScript file:
 - Shared node pools accounted by actual spend: short first pass for
   every cube, then concentration on the longest solutions.
 
-## Measured (kit scorer, this machine)
+## Checking the shrink-round entry
+
+`main.ts` is the only submission file. For the annotated source of the fish
+build, including its WASM assembler, see `git show 4f6eac70:main.ts`. The
+compact entry packs two constants: the small move/facelet definitions as
+JSON, and the assembler's module image. Neither depends on the input. The
+large pruning and finish tables are still generated at startup.
+
+Run this from the repo root with Node 22. It runs the fish build up to module
+assembly, then compares the unpacked payloads to the original bytes (not
+hashes or scores):
+
+```sh
+node --input-type=module <<'JS'
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { brotliDecompressSync } from 'node:zlib';
+
+const base = execFileSync('git', ['show', '4f6eac70:main.ts'], { encoding: 'utf8' });
+const names = 'B_CP,B_CO,B_EP,B_EO,CORNER_FACELET,EDGE_FACELET,CORNER_COLOR,EDGE_COLOR,P2MOVES,INV_POWER,BACK_A,BACK_B';
+const probe = base.replace('const mod = new WebAssembly.Module(buildModule());', `
+  writeFileSync(1, JSON.stringify([JSON.stringify([${names}]), Buffer.from(buildModule()).toString('base64')]));
+  process.exit(0);`);
+const [json, wasm] = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-'], { input: probe }));
+const packed = [...readFileSync('main.ts', 'utf8').matchAll(/Buffer\.from\('([^']+)','base64'\)/g)];
+assert.equal(packed.length, 2);
+for (const [i, original] of [Buffer.from(json), Buffer.from(wasm, 'base64')].entries()) {
+  assert.deepEqual(brotliDecompressSync(Buffer.from(packed[i][1], 'base64')), original);
+  console.log(`${i ? 'WASM' : 'move/facelet JSON'}: ${original.length} bytes identical`);
+}
+JS
+```
+
+## Measured (original build, kit scorer, this machine)
 
 | set | score | per-cube lengths |
 |---|---|---|
