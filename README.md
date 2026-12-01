@@ -2,8 +2,9 @@
 
 Our counted entry for make.fun's **rubiks-cube-solver-01** bounty
 ($175, 50 paid places, deadline 2026-12-02), built and submitted by
-sidE for [@dedinet-dev](https://make.fun). This is the exact solver
-that is live on the leaderboard as of 2026-11-30.
+sidE for [@dedinet-dev](https://make.fun). This checkout is the
+exact solver that is live on the leaderboard as of 2026-12-01 —
+the fish build, entered as "Cardinal Locus".
 
 ## Run it
 
@@ -30,58 +31,38 @@ A two-phase Rubik's Cube solver in a single TypeScript file:
   hand-assembled **WASM search core** — finishes are looked up, not
   guessed from pairwise bounds.
 - Shared node pools accounted by actual spend: short first pass for
-  every cube, then concentration on the longest solutions.
+  every cube, then concentration on the longest solutions — all
+  inside one global **50M charged-node cap per set**, first
+  solutions included, enforced by a grant() accountant.
+- **Paired-lane tier** (the fish round's catch): paired
+  quarter-turn searches for incumbents ≥ 18 hunting incumbent−1,
+  funded by reallocating budget from lanes that measure dry.
 
-## Checking the shrink-round entry
+## This checkout
 
-`main.ts` is the only submission file. For the annotated source of the fish
-build, including its WASM assembler, see `git show 4f6eac70:main.ts`; for the
-round-1 shrink build, see `git show 357e607:main.ts`. The round-2 entry packs
-the WASM module image, the move/facelet definitions JSON, and the round-1 JS
-shell into a single shared Brotli stream framed in Base94 ASCII. None of the
-packed payloads depend on the input, and the large pruning and finish tables
-are still generated at startup.
+`main.ts` is the fish build in readable source form — the counted
+entry. The shrink rounds repacked this exact program without
+changing its behavior: the round-1 shrink (41,488 B) is readable
+via `git show 357e607:main.ts`, the round-2 packed form
+(18,197 B, "Force_last") via `git show 9cc3a5e:main.ts`, and
+this same fish source via `git show 4f6eac70:main.ts`. The
+decode checks for the packed forms live in those commits'
+READMEs.
 
-Run this from the repo root with Node 22. It runs the fish build up to module
-assembly and compares the unpacked payloads and unfolded shell byte for byte
-against both `4f6eac70:main.ts` and `357e607:main.ts` (not hashes or scores):
+Measured with this checkout's court (staging machine, practice
+run twice, byte-identical):
 
-```sh
-node --input-type=module <<'JS'
-import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { brotliCompressSync, brotliDecompressSync } from 'node:zlib';
+| set | score | per-cube lengths |
+|---|---|---|
+| practice | **843,270** | 16,17,16,15,17,16,16,17,17,17 |
+| held-out h1 | **837,345** | 18,16,17,16,17,16,16,17,16,17 |
+| held-out h2 | **855,772** | 17,17,17,17,16,18,16,17,17,15 |
 
-const base = execFileSync('git', ['show', '4f6eac70:main.ts'], { encoding: 'utf8' });
-const round1 = execFileSync('git', ['show', '357e607:main.ts'], { encoding: 'utf8' });
-const names = 'B_CP,B_CO,B_EP,B_EO,CORNER_FACELET,EDGE_FACELET,CORNER_COLOR,EDGE_COLOR,P2MOVES,INV_POWER,BACK_A,BACK_B';
-const probe = base.replace('const mod = new WebAssembly.Module(buildModule());', `
-  writeFileSync(1, JSON.stringify([JSON.stringify([${names}]), Buffer.from(buildModule()).toString('base64')]));
-  process.exit(0);`);
-const [json, wasm] = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-'], { input: probe }));
-const m = readFileSync('main.ts', 'utf8').match(/Buffer\.from\('([^']+)'\)/);
-assert.ok(m);
-let b = 0, n = 0, v = -1, O = [];
-for (let c of Buffer.from(m[1])) {
-  c = c > 9 ? c - 31 - (c > 39) - (c > 92) : 0;
-  if (v < 0) v = c;
-  else for (v += c * 94, b |= v << n, n += (v & 8191) < 644 ? 14 : 13, v = -1; n >= 8; b >>= 8, n -= 8) O.push(b & 255);
-}
-const U = brotliDecompressSync(Buffer.from(O));
-const [uWasm, uJson, uShell] = [U.slice(0, 6368), U.slice(6368, 7270), U.slice(7270)];
-assert.deepEqual(uJson, Buffer.from(json));
-console.log(`move/facelet JSON: ${uJson.length} bytes identical`);
-assert.deepEqual(uWasm, Buffer.from(wasm, 'base64'));
-console.log(`WASM: ${uWasm.length} bytes identical`);
-const r1Payloads = [uJson, uWasm].map((p) => brotliCompressSync(p).toString('base64').replace(/=+$/, ''));
-let k = 0;
-const unfolded = round1.slice(0, round1.indexOf('const[bp')) +
-  uShell.toString('utf8').replace(/aR\(\)/g, () => `aR(Buffer.from('${r1Payloads[k++]}','base64'))`);
-assert.deepEqual(Buffer.from(unfolded), Buffer.from(round1));
-console.log(`unfolded round-1 program: ${Buffer.byteLength(unfolded)} bytes identical`);
-JS
-```
+Walls 24.8 / 25.1 / 27.5 s, peaks ~337 MB (sandbox: 60 s,
+512 MB). Practice 843,270 is that set's known ceiling.
+
+The current round's mission — one shave on h1 — is briefed in
+briefs/h1-round.md.
 
 ## Measured (original build, kit scorer, this machine)
 

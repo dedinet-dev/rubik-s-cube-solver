@@ -14,10 +14,12 @@
 //
 // Bars (the current champion build's measured scores — no set
 // may finish below them):
-//   practice >= 835,615, h1 >= 817,762, h2 >= 833,468
-// Exit code is 0 only when every bar is met. The stretch goal
-// on practice is 843,270 — the best known vector
-// (16,17,16,15,17,16,16,17,17,17), one shave away (i009).
+//   practice >= 843,270, h1 >= 837,345, h2 >= 855,772
+// Exit code is 0 only when every bar is met. Practice sits at
+// its known ceiling (16,17,16,15,17,16,16,17,17,17); the open
+// fish is h1 — one shave anywhere on h1 (~+7-8k) passes
+// practice's 843,270 (the gap is 5,925; h1's last incumbent
+// at 18 is i001).
 // Sandbox limits to respect:
 // 60 s wall and 512 MB per set on one core; the court reports
 // both and flags overruns, but does not fail on them (machines
@@ -33,7 +35,7 @@ import { pointsFor, setScore } from './score.mjs';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const candidate = resolve(process.argv[2] ?? join(HERE, '..', 'main.ts'));
 const SETS = ['practice', 'h1', 'h2'];
-const BAR = { practice: 835615, h1: 837345, h2: 855772 };
+const BAR = { practice: 843270, h1: 837345, h2: 855772 };
 const TIMEOUT_MS = 240000;
 
 function runOnce(setName) {
