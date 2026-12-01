@@ -64,6 +64,16 @@ From a full 48-view census run during the view-sweep round:
 - The court bars in this checkout are the true floors:
   835,615 / 837,345 / 855,772. Trust them.
 
+## Checks
+
+Run from the repo root:
+
+- `node court/run.mjs main.ts` — the full court: all three sets, bars
+  below, practice repeated byte-identical. This is the gate.
+- `taskset -c 0 node court/run.mjs main.ts` — the same court pinned to
+  one CPU, the grader's shape. Report its slowest set too; the build
+  is only done when that number sits well inside 60 s.
+
 ## Reporting
 
 Success is 843,270 with h1/h2 untouched and walls inside the line.
