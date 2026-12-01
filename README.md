@@ -35,34 +35,51 @@ A two-phase Rubik's Cube solver in a single TypeScript file:
 ## Checking the shrink-round entry
 
 `main.ts` is the only submission file. For the annotated source of the fish
-build, including its WASM assembler, see `git show 4f6eac70:main.ts`. The
-compact entry packs two constants: the small move/facelet definitions as
-JSON, and the assembler's module image. Neither depends on the input. The
-large pruning and finish tables are still generated at startup.
+build, including its WASM assembler, see `git show 4f6eac70:main.ts`; for the
+round-1 shrink build, see `git show 357e607:main.ts`. The round-2 entry packs
+the WASM module image, the move/facelet definitions JSON, and the round-1 JS
+shell into a single shared Brotli stream framed in Base94 ASCII. None of the
+packed payloads depend on the input, and the large pruning and finish tables
+are still generated at startup.
 
 Run this from the repo root with Node 22. It runs the fish build up to module
-assembly, then compares the unpacked payloads to the original bytes (not
-hashes or scores):
+assembly and compares the unpacked payloads and unfolded shell byte for byte
+against both `4f6eac70:main.ts` and `357e607:main.ts` (not hashes or scores):
 
 ```sh
 node --input-type=module <<'JS'
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { brotliDecompressSync } from 'node:zlib';
+import { brotliCompressSync, brotliDecompressSync } from 'node:zlib';
 
 const base = execFileSync('git', ['show', '4f6eac70:main.ts'], { encoding: 'utf8' });
+const round1 = execFileSync('git', ['show', '357e607:main.ts'], { encoding: 'utf8' });
 const names = 'B_CP,B_CO,B_EP,B_EO,CORNER_FACELET,EDGE_FACELET,CORNER_COLOR,EDGE_COLOR,P2MOVES,INV_POWER,BACK_A,BACK_B';
 const probe = base.replace('const mod = new WebAssembly.Module(buildModule());', `
   writeFileSync(1, JSON.stringify([JSON.stringify([${names}]), Buffer.from(buildModule()).toString('base64')]));
   process.exit(0);`);
 const [json, wasm] = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-'], { input: probe }));
-const packed = [...readFileSync('main.ts', 'utf8').matchAll(/Buffer\.from\('([^']+)','base64'\)/g)];
-assert.equal(packed.length, 2);
-for (const [i, original] of [Buffer.from(json), Buffer.from(wasm, 'base64')].entries()) {
-  assert.deepEqual(brotliDecompressSync(Buffer.from(packed[i][1], 'base64')), original);
-  console.log(`${i ? 'WASM' : 'move/facelet JSON'}: ${original.length} bytes identical`);
+const m = readFileSync('main.ts', 'utf8').match(/Buffer\.from\('([^']+)'\)/);
+assert.ok(m);
+let b = 0, n = 0, v = -1, O = [];
+for (let c of Buffer.from(m[1])) {
+  c = c > 9 ? c - 31 - (c > 39) - (c > 92) : 0;
+  if (v < 0) v = c;
+  else for (v += c * 94, b |= v << n, n += (v & 8191) < 644 ? 14 : 13, v = -1; n >= 8; b >>= 8, n -= 8) O.push(b & 255);
 }
+const U = brotliDecompressSync(Buffer.from(O));
+const [uWasm, uJson, uShell] = [U.slice(0, 6368), U.slice(6368, 7270), U.slice(7270)];
+assert.deepEqual(uJson, Buffer.from(json));
+console.log(`move/facelet JSON: ${uJson.length} bytes identical`);
+assert.deepEqual(uWasm, Buffer.from(wasm, 'base64'));
+console.log(`WASM: ${uWasm.length} bytes identical`);
+const r1Payloads = [uJson, uWasm].map((p) => brotliCompressSync(p).toString('base64').replace(/=+$/, ''));
+let k = 0;
+const unfolded = round1.slice(0, round1.indexOf('const[bp')) +
+  uShell.toString('utf8').replace(/aR\(\)/g, () => `aR(Buffer.from('${r1Payloads[k++]}','base64'))`);
+assert.deepEqual(Buffer.from(unfolded), Buffer.from(round1));
+console.log(`unfolded round-1 program: ${Buffer.byteLength(unfolded)} bytes identical`);
 JS
 ```
 
