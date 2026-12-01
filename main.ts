@@ -2754,7 +2754,7 @@ function readOut(mem) {
       ex.budget.value = BigInt(Math.max(0, Math.floor(budget.left)));
       const r = ex.tryTotal(limit, start | 0);
       budget.left = Number(ex.budget.value);
-      return r === 1 ? { moves: readOut(ex.mem) } : r === 0 ? 'proof' : 'budget';
+      return r === 1 ? { moves: readOut(ex.mem), alt: ex.alt.value !== 0 } : r === 0 ? 'proof' : 'budget';
     },
   };
   return api;
@@ -2779,9 +2779,9 @@ function solveFirst(cube, budget) {
   addCharge(before - Math.max(0, budget.left));
   return result;
 }
-function tryTotal(cube, limit, budget, start = 0) {
+function tryTotal(cube, limit, budget, start = 0, pair = 0) {
   const before = budget.left;
-  const result = wasmEngine !== null ? wasmEngine.tryTotal(cube, limit, budget, start) : tryTotalJS(cube, limit, budget, start);
+  const result = wasmEngine !== null ? wasmEngine.tryTotal(cube, limit, budget, start, pair) : tryTotalJS(cube, limit, budget, start);
   addCharge(before - Math.max(0, budget.left));
   return result;
 }
@@ -3284,6 +3284,42 @@ function viewSweep(jobs, budgetNodes, cap) {
   return pool;
 }
 
+// Give survivors of the plain sweep a different split: F*c and F'*c
+// have the same phase-1 tree. At a leaf, pair 2 tests both subgroup
+// finishes. Start with the census's cheapest rotation, then its inverse
+// view; serve one lane per cube before spending a second cap on a miss.
+function pairedSweep(jobs, pool, cap) {
+  if (!wasmEngine || !pool) return;
+  const work = jobs.filter(({ state: st }) => st?.allViews && !st.done && st.best && st.len >= 18)
+    .sort((a, b) => b.state.len - a.state.len);
+  const m = 6, pair = 2;
+  for (const vi of [28, 29]) {
+    for (const job of work) {
+      if (!pool) return;
+      const st = job.state;
+      if (st.done || st.len < 18) continue;
+      const target = st.len - 1, v = st.allViews[vi];
+      const root = mul(MOVES[m], v.c), h = phase1Bound(root);
+      const given = Math.min(pool, cap), budget = { left: given };
+      const r = tryTotal(root, target - 1, budget, h, pair);
+      const spent = given - Math.max(0, budget.left);
+      pool -= spent;
+      if (typeof r === 'object') {
+        // If (P*c)*S = 1, S*P solves c. Pay for the actual sibling
+        // before mapping back (especially important for inverse views).
+        const cand = merged(mapSolution(v, r.moves.concat(r.alt ? m + 2 : m)));
+        if (cand.length <= target && isSolved(applyMoves(job.cube, cand))) {
+          st.best = cand;
+          st.len = cand.length;
+          st.proven.clear();
+          if (st.len <= st.lb) st.done = true;
+        }
+      }
+      if (DEBUG_DEEP) console.error(`[paired] ${job.id} target=${target} vi=${vi} prefix=${m} pair=${pair} h=${h} spent=${spent} result=${typeof r === 'object' ? (st.len <= target ? 'found' : 'rejected') : r} alt=${r.alt || false}`);
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Main: read every instance, solve, write every answer.
 // ---------------------------------------------------------------------------
@@ -3492,7 +3528,7 @@ function main() {
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] deeplane=${PHASE_NODES.deeplane || 0}`);
   // One pre-turn pool shared across all three lotteries. A later tier
   // receives any unspent nodes; none receives a per-cube allowance.
-  let preTurnPool = grant(envBudget('RUBIK_B_PRETURN', 3_800_000));
+  let preTurnPool = grant(envBudget('RUBIK_B_PRETURN', 3_300_000));
   NODE_PHASE = 'target16';
   const target16Given = Math.min(preTurnPool, envBudget('RUBIK_B_TARGET16', 2_100_000));
   preTurnPool -= target16Given - preTurnLottery(jobs, target16Given, 16_000, 2, false);
@@ -3505,9 +3541,14 @@ function main() {
   preTurnLottery(jobs, preTurnPool, 8_000, 1, false);
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] preturn=${PHASE_NODES.preturn || 0}`);
   NODE_PHASE = 'views';
-  viewSweep(jobs, grant(envBudget('RUBIK_B_VIEWS', 4_000_000)), envBudget('RUBIK_B_VIEW_CAP', 550_000));
+  viewSweep(jobs, grant(envBudget('RUBIK_B_VIEWS', 3_000_000)), envBudget('RUBIK_B_VIEW_CAP', 550_000));
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] views=${PHASE_NODES.views || 0}`);
   stage('views');
+  // Reallocate dry tails: 0.5M from pre-turns and 1M from plain views.
+  NODE_PHASE = 'paired';
+  pairedSweep(jobs, grant(envBudget('RUBIK_B_PAIRED', 1_500_000)), envBudget('RUBIK_B_PAIRED_CAP', 750_000));
+  if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] paired=${PHASE_NODES.paired || 0}`);
+  stage('paired');
   if (DEBUG_DEEP) for (const job of jobs) console.error(`[deep-total] ${job.id} len=${job.state ? job.state.len : 'null'} deepSpent=${(job.state && job.state.deepSpent) || 0}`);
   if (process.env.RUBIK_NODE_REPORT === '1') console.error(`[nodes] total=${CHARGED_NODES}`);
   const NAMES = ['', '2', "'"];
