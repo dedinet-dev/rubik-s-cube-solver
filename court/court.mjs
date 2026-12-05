@@ -59,7 +59,7 @@ for (let si = 0; si < setDirs.length; si++) {
   const setDir = resolve(setDirs[si]);
   const name = basename(setDir);
   const r = await runOnce(join(setDir, 'input'));
-  if (r.error) { console.log(`  ${name}: RUN FAILED ${r.error}`); continue; }
+  if (r.error) { console.log(`  ${name}: RUN FAILED ${r.error}`); process.exitCode = 1; continue; }
   const a = scoreSet(setDir, r.out);
   let det = '';
   if (si === 0) {
@@ -69,7 +69,12 @@ for (let si = 0; si < setDirs.length; si++) {
       process.exitCode = 1;
     } else {
       const b = scoreSet(setDir, r2.out);
-      det = JSON.stringify(a.sols) === JSON.stringify(b.sols) ? ', determinism OK' : ', DETERMINISM FAILED';
+      if (JSON.stringify(a.sols) === JSON.stringify(b.sols)) {
+        det = ', determinism OK';
+      } else {
+        det = ', DETERMINISM FAILED';
+        process.exitCode = 1;
+      }
     }
     rmSync(r2.out, { recursive: true, force: true });
   }
