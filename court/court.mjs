@@ -3,7 +3,7 @@
 //   node court.mjs <solverMain.ts> <setDir> [<setDir> ...]
 //
 // Each setDir holds input/<id>/cube.txt and pars.json ({id: par}).
-// A set is run the way the grader runs it: one process, one 60 s wall
+// A set is run the way the grader runs it: one process, one wall
 // for the whole set, MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR envs.
 // The first set is run twice; outputs must be byte-identical.
 // Scores use the competition formula via ./score.mjs (200 +
@@ -12,6 +12,17 @@
 // There is deliberately NO pass bar. The old court's bars were the
 // layering machine's cousin: they made a rehearsed set the target.
 // Fresh-draw sets are the verdict; report the distribution.
+//
+// ARENA HANDICAP — the ONE deliberate divergence of this checkout's
+// court from the home court: WALL_MS below is 30,000, not 60,000.
+// Measured speed ratio between the arena sandbox and the
+// grader-class home box is ~2x (Version B's build: ~38 s per set in
+// the arena vs 72-79 s at home; the fish incumbent on fresh-v1:
+// 16.1 s in the arena vs 27.6 s at home). A build that fits 30 s
+// under this handicapped court is therefore priced for ~60 s on
+// the grader's hardware class. The home court keeps the true 60 s
+// wall and is NOT handicapped; adoption is judged there, never
+// here. See briefs/run2-handicap-round.md.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -21,7 +32,7 @@ import { pointsFor, setScore } from './score.mjs';
 const [solverArg, ...setDirs] = process.argv.slice(2);
 if (!solverArg || setDirs.length === 0) { console.error('usage: node court.mjs <solver> <setDir> [...]'); process.exit(2); }
 const solver = resolve(solverArg);
-const WALL_MS = 60_000;
+const WALL_MS = 30_000; // ARENA HANDICAP (home court: 60_000) — see header.
 
 function runOnce(input) {
   return new Promise((res) => {
@@ -53,7 +64,7 @@ function scoreSet(setDir, outDir) {
   return { score: setScore(points), lengths, sols };
 }
 
-console.log(`court: ${basename(solver)}  wall/set 60s`);
+console.log(`court: ${basename(solver)}  wall/set 30s (ARENA HANDICAP; home wall 60s)`);
 let totMin = Infinity, totSum = 0;
 for (let si = 0; si < setDirs.length; si++) {
   const setDir = resolve(setDirs[si]);
