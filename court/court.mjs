@@ -64,8 +64,13 @@ for (let si = 0; si < setDirs.length; si++) {
   let det = '';
   if (si === 0) {
     const r2 = await runOnce(join(setDir, 'input'));
-    const b = scoreSet(setDir, r2.out);
-    det = JSON.stringify(a.sols) === JSON.stringify(b.sols) ? ', determinism OK' : ', DETERMINISM FAILED';
+    if (r2.error) {
+      det = `, DETERMINISM FAILED: repeat run failed (${r2.error})`;
+      process.exitCode = 1;
+    } else {
+      const b = scoreSet(setDir, r2.out);
+      det = JSON.stringify(a.sols) === JSON.stringify(b.sols) ? ', determinism OK' : ', DETERMINISM FAILED';
+    }
     rmSync(r2.out, { recursive: true, force: true });
   }
   console.log(`  ${name}: ${a.score.toLocaleString('en-US')}  lengths ${a.lengths.join(',')}  wall ${r.wall.toFixed(1)}s${r.killed ? ' KILLED' : ''}${det}`);
